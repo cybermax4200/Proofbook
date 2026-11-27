@@ -282,4 +282,89 @@ describe('Encrypted Record Ingestion & Retrieval Routes', () => {
     assert.equal(res.statusCode, 400);
     assert.match(JSON.parse(res.body).message, /revoked/i);
   });
+
+  test('queries audit logs with filters/pagination and reconciles quoted RFC 4180 CSV', async () => {
+    const keypair = generateEd25519Keypair();
+    const regRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email: 'csv_audit@acme.org',
+        password: 'password123',
+        publicKey: keypair.publicKeyHex,
+      },
+    });
+    const { token, key } = JSON.parse(regRes.body);
+
+    const orgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/orgs',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { name: 'CSV & Audit Org' },
+    });
+    const orgId = JSON.parse(orgRes.body).org.id;
+
+    const recordId = 'rec_csv_quoted_1';
+    const createdAt = '2026-11-10T10:00:00Z';
+    const fieldRoot = 'dd'.repeat(32);
+    const leafBytes = computeRecordLeaf({
+      recordId,
+      author: keypair.publicKeyHex,
+      createdAt,
+      fieldRoot,
+    });
+    const signatureHex = Buffer.from(sign(leafBytes, keypair.secretKey)).toString('hex');
+
+    const recRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/orgs/${orgId}/records`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        recordId,
+        createdAt,
+        fieldRoot: `0x${fieldRoot.toUpperCase()}`,
+        authorKeyId: key.id,
+        authorSignature: signatureHex,
+        ciphertext: JSON.stringify({
+          fields: { amount: '1250.00', currency: 'USD', payee: 'Acme, Inc.' },
+        }),
+      },
+    });
+    assert.equal(recRes.statusCode, 201);
+    assert.equal(JSON.parse(recRes.body).record.fieldRoot, fieldRoot);
+
+    // Import RFC 4180 CSV with quoted amount containing comma and quoted description containing comma
+    const csvPayload = [
+      'date,amount,currency,description',
+      '2026-11-10,"1,250.00",USD,"Payment to Acme, Inc."',
+    ].join('\n');
+
+    const impRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/orgs/${orgId}/imports`,
+      headers: { authorization: `Bearer ${token}` },
+      payload: {
+        source: 'bank_csv',
+        csv: csvPayload,
+      },
+    });
+    assert.equal(impRes.statusCode, 201);
+    const impBody = JSON.parse(impRes.body);
+    assert.equal(impBody.matchedCount, 1);
+    assert.equal(impBody.unmatchedCount, 0);
+    assert.equal(impBody.flags.length, 0);
+
+    // Query audit logs with malformed pagination params
+    const logsRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/orgs/${orgId}/audit-logs?action=record.submitted&limit=abc&offset=-5`,
+      headers: { authorization: `Bearer ${token}` },
+    });
+    assert.equal(logsRes.statusCode, 200);
+    const logsBody = JSON.parse(logsRes.body);
+    assert.equal(logsBody.limit, 50);
+    assert.equal(logsBody.offset, 0);
+    assert.equal(logsBody.count, 1);
+    assert.equal(logsBody.auditLogs[0].recordId, recordId);
+  });
 });

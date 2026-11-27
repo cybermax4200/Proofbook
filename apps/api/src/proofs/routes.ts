@@ -198,46 +198,48 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
       const ledger = 100000 + nextOnchainId * 10;
       const anchoredAt = new Date();
 
-      await request.db.insert(checkpoints).values({
-        id: cpId,
-        orgId,
-        onchainId: nextOnchainId,
-        root: tree.rootHex,
-        prevRoot,
-        recordCount: cumulativeRecordCount,
-        periodStart,
-        periodEnd,
-        txHash,
-        ledger,
-        anchoredAt,
-      });
-
-      for (let i = 0; i < uncheckpointed.length; i++) {
-        await request.db.insert(checkpointRecords).values({
-          checkpointId: cpId,
-          recordId: uncheckpointed[i].id,
-          leafIndex: i,
+      await request.db.transaction(async (tx) => {
+        await tx.insert(checkpoints).values({
+          id: cpId,
+          orgId,
+          onchainId: nextOnchainId,
+          root: tree.rootHex,
+          prevRoot,
+          recordCount: cumulativeRecordCount,
+          periodStart,
+          periodEnd,
+          txHash,
+          ledger,
+          anchoredAt,
         });
-      }
 
-      for (let level = 0; level < tree.levels.length; level++) {
-        const levelNodes = tree.levels[level];
-        for (let idx = 0; idx < levelNodes.length; idx++) {
-          await request.db.insert(merkleNodes).values({
+        for (let i = 0; i < uncheckpointed.length; i++) {
+          await tx.insert(checkpointRecords).values({
             checkpointId: cpId,
-            level,
-            idx,
-            hash: Buffer.from(levelNodes[idx]).toString('hex'),
+            recordId: uncheckpointed[i].id,
+            leafIndex: i,
           });
         }
-      }
 
-      await request.db.insert(auditLogs).values({
-        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-        orgId,
-        actorId: userId,
-        action: 'checkpoint.anchored',
-        reason: `Anchored checkpoint #${nextOnchainId} with ${uncheckpointed.length} record(s), root ${tree.rootHex}`,
+        for (let level = 0; level < tree.levels.length; level++) {
+          const levelNodes = tree.levels[level];
+          for (let idx = 0; idx < levelNodes.length; idx++) {
+            await tx.insert(merkleNodes).values({
+              checkpointId: cpId,
+              level,
+              idx,
+              hash: Buffer.from(levelNodes[idx]).toString('hex'),
+            });
+          }
+        }
+
+        await tx.insert(auditLogs).values({
+          id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+          orgId,
+          actorId: userId,
+          action: 'checkpoint.anchored',
+          reason: `Anchored checkpoint #${nextOnchainId} with ${uncheckpointed.length} record(s), root ${tree.rootHex}`,
+        });
       });
 
       const createdRows = await request.db

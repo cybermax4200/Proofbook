@@ -58,6 +58,56 @@ function normalizeCanonicalEvidenceHash(inputHash?: string, rawContent?: string)
   return `sha256:${hexPart}`;
 }
 
+function parsePagination(limitStr?: string, offsetStr?: string): { limit: number; offset: number } {
+  const parsedLimit = Number.parseInt(limitStr || '50', 10);
+  const limit = Number.isNaN(parsedLimit) || parsedLimit < 1 ? 50 : Math.min(parsedLimit, 100);
+  const parsedOffset = Number.parseInt(offsetStr || '0', 10);
+  const offset = Number.isNaN(parsedOffset) || parsedOffset < 0 ? 0 : parsedOffset;
+  return { limit, offset };
+}
+
+function parseCsvLine(line: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < line.length && line[i + 1] === '"') {
+          current += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+
+  result.push(current.trim());
+  return result;
+}
+
+function normalizeDecimalAmount(val?: string): string | null {
+  if (!val) return null;
+  const cleaned = val.replace(/[\s,]/g, '').replace(/^-/, '');
+  if (!/^\d+(\.\d+)?$/.test(cleaned)) {
+    return null;
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num.toFixed(2) : null;
+}
+
 export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOptions) {
   const storage = options.storage;
 
@@ -276,7 +326,7 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
           authorKeyId: authorKey.id,
           status: initialStatus,
           leafHash: computedLeafHex,
-          fieldRoot: body.fieldRoot,
+          fieldRoot: body.fieldRoot.replace(/^0x/, '').toLowerCase(),
           ciphertextRef,
           seqNo,
           createdAt,
@@ -669,8 +719,7 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         offset?: string;
       };
 
-      const limit = Math.min(parseInt(query.limit || '50', 10), 100);
-      const offset = parseInt(query.offset || '0', 10);
+      const { limit, offset } = parsePagination(query.limit, query.offset);
 
       const conditions = [eq(records.orgId, orgId)];
       if (query.status) {
@@ -849,7 +898,7 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
           .map((l) => l.trim())
           .filter(Boolean);
         for (let i = 0; i < rawLines.length; i++) {
-          const cols = rawLines[i].split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+          const cols = parseCsvLine(rawLines[i]);
           if (i === 0 && cols[0]?.toLowerCase() === 'date') {
             continue;
           }
@@ -927,13 +976,19 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
 
       for (const item of parsedLines) {
         const lineId = 'sl_' + crypto.randomUUID().replace(/-/g, '');
-        // Match by exact amount + currency, or by record ID mentioned in description
-        let match = recordMeta.find(
-          (r) =>
-            !r.matched &&
-            ((r.amount === item.amount && (!r.currency || r.currency === item.currency)) ||
-              (item.description && item.description.includes(r.id)))
-        );
+        const normItemAmount = normalizeDecimalAmount(item.amount);
+        // Match by normalized amount + currency, or by record ID mentioned in description
+        let match = recordMeta.find((r) => {
+          if (r.matched) return false;
+          const normRecAmount = normalizeDecimalAmount(r.amount);
+          const amountMatches =
+            (normItemAmount && normRecAmount && normItemAmount === normRecAmount) ||
+            r.amount === item.amount;
+          return (
+            (amountMatches && (!r.currency || r.currency === item.currency)) ||
+            Boolean(item.description && item.description.includes(r.id))
+          );
+        });
 
         let matchedRecordId: string | null = null;
         let pendingFlag: {
@@ -948,8 +1003,14 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         if (match) {
           match.matched = true;
           matchedRecordId = match.id;
-          // Check if amount differs when matched by record ID
-          if (match.amount && match.amount !== item.amount) {
+          const normRecAmount = normalizeDecimalAmount(match.amount);
+          const amountDiffers =
+            match.amount &&
+            (normItemAmount && normRecAmount
+              ? normItemAmount !== normRecAmount
+              : match.amount !== item.amount);
+          // Check if amount or currency differs when matched by record ID
+          if (amountDiffers) {
             const flagId = 'flg_' + crypto.randomUUID().replace(/-/g, '');
             pendingFlag = {
               id: flagId,
@@ -958,6 +1019,16 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
               sourceLineId: lineId,
               kind: 'amount_mismatch',
               detail: `Statement line amount ${item.amount} ${item.currency} does not match record amount ${match.amount}`,
+            };
+          } else if (match.currency && match.currency !== item.currency) {
+            const flagId = 'flg_' + crypto.randomUUID().replace(/-/g, '');
+            pendingFlag = {
+              id: flagId,
+              orgId,
+              recordId: match.id,
+              sourceLineId: lineId,
+              kind: 'currency_mismatch',
+              detail: `Statement line currency ${item.currency} does not match record currency ${match.currency}`,
             };
           }
         } else {
@@ -1101,6 +1172,45 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
       const updated = await request.db.select().from(flags).where(eq(flags.id, flagId));
       return {
         flag: updated[0],
+      };
+    }
+  );
+
+  // List audit logs for an organization
+  app.get(
+    '/orgs/:id/audit-logs',
+    { preHandler: [requireOrgRole([])] },
+    async (request: FastifyRequest) => {
+      const { id: orgId } = request.params as { id: string };
+      const query = request.query as {
+        action?: string;
+        recordId?: string;
+        limit?: string;
+        offset?: string;
+      };
+
+      const { limit, offset } = parsePagination(query.limit, query.offset);
+      const conditions = [eq(auditLogs.orgId, orgId)];
+      if (query.action) {
+        conditions.push(eq(auditLogs.action, query.action));
+      }
+      if (query.recordId) {
+        conditions.push(eq(auditLogs.recordId, query.recordId));
+      }
+
+      const rows = await request.db
+        .select()
+        .from(auditLogs)
+        .where(and(...conditions))
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(limit)
+        .offset(offset);
+
+      return {
+        auditLogs: rows,
+        count: rows.length,
+        limit,
+        offset,
       };
     }
   );

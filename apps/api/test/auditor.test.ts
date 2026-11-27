@@ -646,4 +646,76 @@ describe('Auditor Workspace & Proof Bundler', () => {
     assert.equal(badRootRes.statusCode, 400);
     assert.ok(JSON.parse(badRootRes.body).message.includes('RootMismatch'));
   });
+
+  test('Engagement lifecycle (PATCH engagement & request response) and revocation enforcement', async () => {
+    const data = await setupTestOrganization();
+    const { admin, orgId, auditor } = data;
+
+    // Create engagement
+    const engRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/orgs/${orgId}/engagements`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: {
+        auditorEmail: auditor.user.email,
+        auditorAddress: auditor.stellarKeypair.publicKey(),
+        title: 'Lifecycle Engagement',
+        scope: { recordTypes: ['payment'] },
+      },
+    });
+    assert.equal(engRes.statusCode, 201);
+    const eid = JSON.parse(engRes.body).engagement.id;
+
+    // Create a request
+    const reqRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/engagements/${eid}/requests`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+      payload: { text: 'Please provide receipt for invoice #42' },
+    });
+    assert.equal(reqRes.statusCode, 201);
+    const reqId = JSON.parse(reqRes.body).request.id;
+
+    // Respond to request (status defaults to 'responded')
+    const patchReqRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/engagements/${eid}/requests/${reqId}`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: { response: 'Uploaded receipt #42' },
+    });
+    assert.equal(patchReqRes.statusCode, 200);
+    const patchedReq = JSON.parse(patchReqRes.body).request;
+    assert.equal(patchedReq.status, 'responded');
+    assert.equal(patchedReq.response, 'Uploaded receipt #42');
+
+    // Close request
+    const closeReqRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/engagements/${eid}/requests/${reqId}`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+      payload: { status: 'closed' },
+    });
+    assert.equal(closeReqRes.statusCode, 200);
+    assert.equal(JSON.parse(closeReqRes.body).request.status, 'closed');
+
+    // Revoke engagement
+    const revokeRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/orgs/${orgId}/engagements/${eid}`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: { status: 'revoked', title: 'Revoked Engagement' },
+    });
+    assert.equal(revokeRes.statusCode, 200);
+    const revokedEng = JSON.parse(revokeRes.body).engagement;
+    assert.equal(revokedEng.status, 'revoked');
+    assert.equal(revokedEng.title, 'Revoked Engagement');
+
+    // Revoked engagement blocks record listing
+    const listRecRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/engagements/${eid}/records`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+    });
+    assert.equal(listRecRes.statusCode, 403);
+  });
 });

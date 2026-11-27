@@ -262,8 +262,10 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
 
     const scope: EngagementScope = JSON.parse(eng.scope);
     const query = request.query as { limit?: string; offset?: string; type?: string; status?: string };
-    const limit = Math.min(parseInt(query.limit || '50', 10), 100);
-    const offset = parseInt(query.offset || '0', 10);
+    const parsedLimit = Number.parseInt(query.limit || '50', 10);
+    const limit = Number.isNaN(parsedLimit) || parsedLimit < 1 ? 50 : Math.min(parsedLimit, 100);
+    const parsedOffset = Number.parseInt(query.offset || '0', 10);
+    const offset = Number.isNaN(parsedOffset) || parsedOffset < 0 ? 0 : parsedOffset;
 
     // Build filter conditions based on organization and engagement scope
     const conditions = [eq(records.orgId, eng.orgId)];
@@ -807,6 +809,136 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
           ...reportPayload,
           digest: reportDigest,
         },
+      });
+    }
+  );
+
+  // 11. PATCH /orgs/:id/engagements/:eid: Update engagement status, title, or scope
+  app.patch(
+    '/orgs/:id/engagements/:eid',
+    { preHandler: [requireOrgRole(['admin'])] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { id: orgId, eid } = request.params as { id: string; eid: string };
+      const adminUserId = request.user.id;
+      const body = (request.body || {}) as {
+        status?: string;
+        title?: string;
+        scope?: EngagementScope;
+      };
+
+      const existing = await request.db
+        .select()
+        .from(engagements)
+        .where(and(eq(engagements.id, eid), eq(engagements.orgId, orgId)));
+
+      if (existing.length === 0) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: 'Engagement not found',
+        });
+      }
+
+      const validStatuses = ['active', 'completed', 'revoked'];
+      if (body.status !== undefined && !validStatuses.includes(body.status)) {
+        return reply.status(400).send({
+          error: 'Bad Request',
+          message: `Invalid status "${body.status}". Allowed: ${validStatuses.join(', ')}`,
+        });
+      }
+
+      const updates: Partial<typeof engagements.$inferInsert> = {};
+      if (body.status !== undefined) updates.status = body.status;
+      if (body.title !== undefined && body.title.trim()) updates.title = body.title.trim();
+      if (body.scope !== undefined) updates.scope = JSON.stringify(body.scope);
+
+      if (Object.keys(updates).length > 0) {
+        await request.db.update(engagements).set(updates).where(eq(engagements.id, eid));
+      }
+
+      await request.db.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+        orgId,
+        actorId: adminUserId,
+        action: body.status === 'revoked' ? 'engagement.revoked' : 'engagement.updated',
+        reason: `Updated engagement "${eid}" (${Object.keys(updates).join(', ') || 'no-op'})`,
+      });
+
+      const updatedRows = await request.db.select().from(engagements).where(eq(engagements.id, eid));
+      const updated = updatedRows[0];
+      return reply.status(200).send({
+        engagement: {
+          ...updated,
+          scope: JSON.parse(updated.scope),
+        },
+      });
+    }
+  );
+
+  // 12. PATCH /engagements/:eid/requests/:reqId: Respond to or close an engagement request
+  app.patch(
+    '/engagements/:eid/requests/:reqId',
+    { preHandler: [app.authenticate] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { eid, reqId } = request.params as { eid: string; reqId: string };
+      const check = await getAuthorizedEngagement(request, eid);
+      if (check.error || !check.engagement) {
+        return reply.status(check.status || 403).send({ error: check.error, message: check.message });
+      }
+
+      const existing = await request.db
+        .select()
+        .from(engagementRequests)
+        .where(and(eq(engagementRequests.id, reqId), eq(engagementRequests.engagementId, eid)));
+
+      if (existing.length === 0) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: 'Engagement request not found',
+        });
+      }
+
+      const body = (request.body || {}) as { status?: string; response?: string };
+      const validStatuses = ['open', 'responded', 'closed'];
+      if (body.status !== undefined && !validStatuses.includes(body.status)) {
+        return reply.status(400).send({
+          error: 'Bad Request',
+          message: `Invalid request status "${body.status}". Allowed: ${validStatuses.join(', ')}`,
+        });
+      }
+
+      const updates: Partial<typeof engagementRequests.$inferInsert> = {};
+      if (body.response !== undefined) {
+        updates.response = body.response;
+        if (body.status === undefined) {
+          updates.status = 'responded';
+        }
+      }
+      if (body.status !== undefined) {
+        updates.status = body.status;
+      }
+
+      if (Object.keys(updates).length > 0) {
+        await request.db
+          .update(engagementRequests)
+          .set(updates)
+          .where(eq(engagementRequests.id, reqId));
+      }
+
+      await request.db.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+        orgId: check.engagement.orgId,
+        actorId: request.user.id,
+        action: 'engagement.request.updated',
+        reason: `Updated request "${reqId}" status to "${updates.status || existing[0].status}"`,
+      });
+
+      const updated = await request.db
+        .select()
+        .from(engagementRequests)
+        .where(eq(engagementRequests.id, reqId));
+
+      return reply.status(200).send({
+        request: updated[0],
       });
     }
   );
