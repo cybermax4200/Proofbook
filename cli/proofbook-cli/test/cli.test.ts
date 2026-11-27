@@ -109,4 +109,57 @@ describe('Proofbook CLI', () => {
       fs.unlinkSync(bundleFile);
     }
   });
+
+  it('inspects a bundle with inspect command and --json', async () => {
+    const bundleFile = createTempBundle(false);
+    try {
+      const code = await main(['inspect', bundleFile, '--json']);
+      assert.strictEqual(code, 0);
+      const codeHuman = await main(['inspect', bundleFile]);
+      assert.strictEqual(codeHuman, 0);
+    } finally {
+      fs.unlinkSync(bundleFile);
+    }
+  });
+
+  it('supports batch verification across multiple files and directories', async () => {
+    const validFile1 = createTempBundle(false);
+    const validFile2 = createTempBundle(false);
+    const badFile = createTempBundle(true);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-cli-batch-'));
+    const dirFile = path.join(tmpDir, 'bundle.json');
+    fs.copyFileSync(validFile1, dirFile);
+
+    try {
+      assert.strictEqual(
+        await main(['verify', validFile1, validFile2, '--skip-blockchain']),
+        0
+      );
+      assert.strictEqual(
+        await main(['verify', validFile1, badFile, '--skip-blockchain', '--json']),
+        1
+      );
+      assert.strictEqual(
+        await main(['verify', tmpDir, '--skip-blockchain']),
+        0
+      );
+      assert.strictEqual(
+        await main([
+          'verify',
+          validFile1,
+          '--skip-blockchain',
+          '--auditor',
+          'GBHTYTJUH6BFBVER5OHDLLYYW4KOYH6J6L7WZVIAWH74H7FSOQCEZHI5',
+          '--auditor',
+          'GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ',
+        ]),
+        0
+      );
+    } finally {
+      fs.unlinkSync(validFile1);
+      fs.unlinkSync(validFile2);
+      fs.unlinkSync(badFile);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

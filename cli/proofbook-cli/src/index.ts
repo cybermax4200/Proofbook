@@ -25,26 +25,30 @@ function printHelp() {
 ${c.bold}Proofbook PB1 Verifier CLI${c.reset}
 
 ${c.bold}USAGE:${c.reset}
-  proofbook verify <path-to-bundle.json> [options]
+  proofbook verify <path-or-dir>... [options]
+  proofbook inspect <path-to-bundle.json> [options]
 
 ${c.bold}COMMANDS:${c.reset}
-  verify <file>             Verifies a PB1 proof bundle and checks on-chain Stellar anchor
+  verify <target>...        Verifies one or more PB1 proof bundles (files or directories)
+  inspect <file>            Inspects a PB1 proof bundle metadata without network calls
 
 ${c.bold}OPTIONS:${c.reset}
   -n, --network <name>      Stellar network ('testnet', 'public', or 'standalone')
   -c, --contract <id>       Override Soroban contract ID
   --rpc-url <url>           Override Soroban RPC URL
-  --auditor <address>       Stellar auditor address to check witness record for
+  --auditor <address>       Stellar auditor address to check (repeatable)
   --skip-blockchain         Perform offline cryptographic verification only
   --offline                 Alias for --skip-blockchain
-  --json                    Output full verification report as JSON
+  --json                    Output full report as JSON
   -v, --verbose             Print detailed intermediate proof values
   -h, --help                Show this help message
 
 ${c.bold}EXAMPLES:${c.reset}
   proofbook verify ./spec/test-vectors/sample-bundle.json --network testnet
-  proofbook verify ./bundle.json --skip-blockchain
-  proofbook verify ./bundle.json --network testnet --auditor GA...ABCD
+  proofbook verify ./bundle1.json ./bundle2.json --skip-blockchain
+  proofbook verify ./bundles-dir --skip-blockchain --json
+  proofbook inspect ./spec/test-vectors/sample-bundle.json
+  proofbook verify ./bundle.json --network testnet --auditor GA...ABCD --auditor GB...EFGH
 `);
 }
 
@@ -116,7 +120,10 @@ export function renderTerminalReport(
   const appVerified = report.approverCountVerified;
   const approverOk = appTotal === 0 || appVerified === appTotal;
   const approverStatus = approverOk ? `${c.green}OK${c.reset}` : `${c.red}FAIL${c.reset}`;
-  const approverDetail = ` ${c.gray}(${appVerified} of ${Math.max(1, appTotal)} required)${c.reset}`;
+  const approverDetail =
+    appTotal === 0
+      ? ` ${c.gray}(none present)${c.reset}`
+      : ` ${c.gray}(${appVerified} of ${appTotal} verified)${c.reset}`;
   console.log(`${formatLeader('Approver signatures')}${approverStatus}${approverDetail}`);
 
   // 6. Auditor witnesses
@@ -154,12 +161,86 @@ export function renderTerminalReport(
   }
 }
 
+export interface BundleInspectionSummary {
+  version: string;
+  network: string;
+  org: string | null;
+  contractId: string | null;
+  checkpointId: number | null;
+  recordId: string;
+  createdAt: string;
+  author: string;
+  disclosureMode: 'selective' | 'full';
+  disclosedFields: string[];
+  merklePathDepth: number;
+  approverCount: number;
+  auditors: string[];
+  expectedRoot: string;
+}
+
+export function inspectBundle(bundle: ProofBundle): BundleInspectionSummary {
+  const disclosedFields = Object.keys(bundle.record?.disclosed_fields || {}).sort();
+  const hasFieldProofs = Boolean(
+    bundle.record?.field_proofs && Object.keys(bundle.record.field_proofs).length > 0
+  );
+  const auditors = bundle.auditors
+    ? [...bundle.auditors]
+    : bundle.auditor
+      ? [bundle.auditor]
+      : [];
+
+  return {
+    version: bundle.version || 'unknown',
+    network: bundle.network || 'standalone',
+    org: bundle.org || null,
+    contractId: bundle.contract_id || null,
+    checkpointId: bundle.checkpoint_id ?? null,
+    recordId: bundle.record?.record_id || 'unknown',
+    createdAt: bundle.record?.created_at || 'unknown',
+    author: bundle.record?.author || 'unknown',
+    disclosureMode: hasFieldProofs ? 'selective' : 'full',
+    disclosedFields,
+    merklePathDepth: Array.isArray(bundle.merkle_path) ? bundle.merkle_path.length : 0,
+    approverCount: Array.isArray(bundle.signatures?.approvers)
+      ? bundle.signatures.approvers.length
+      : 0,
+    auditors,
+    expectedRoot: bundle.expected_root || '',
+  };
+}
+
+function collectBundleFiles(targets: string[]): { files: string[]; missing: string[] } {
+  const files: string[] = [];
+  const missing: string[] = [];
+
+  for (const target of targets) {
+    const resolved = path.resolve(target);
+    if (!fs.existsSync(resolved)) {
+      missing.push(resolved);
+      continue;
+    }
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) {
+      const entries = fs
+        .readdirSync(resolved)
+        .filter((name) => name.toLowerCase().endsWith('.json'))
+        .sort()
+        .map((name) => path.join(resolved, name));
+      files.push(...entries);
+    } else {
+      files.push(resolved);
+    }
+  }
+
+  return { files, missing };
+}
+
 export async function main(args: string[] = process.argv.slice(2)): Promise<number> {
   const optionsConfig = {
     network: { type: 'string' as const, short: 'n' },
     contract: { type: 'string' as const, short: 'c' },
     'rpc-url': { type: 'string' as const },
-    auditor: { type: 'string' as const },
+    auditor: { type: 'string' as const, multiple: true },
     'skip-blockchain': { type: 'boolean' as const, default: false },
     offline: { type: 'boolean' as const, default: false },
     json: { type: 'boolean' as const, default: false },
@@ -186,69 +267,191 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
   }
 
   const positionals = parsed.positionals;
-  let command = positionals[0];
-  let bundleFilePath: string | undefined;
+  const first = positionals[0];
 
-  if (command === 'verify') {
-    bundleFilePath = positionals[1];
-  } else if (command && fs.existsSync(command)) {
-    // Convenient shortcut: `proofbook path/to/bundle.json`
-    bundleFilePath = command;
-    command = 'verify';
+  if (first === 'inspect') {
+    const target = positionals[1];
+    if (!target) {
+      console.error(`${c.red}Error:${c.reset} Missing path to bundle file.`);
+      printHelp();
+      return 1;
+    }
+    const resolved = path.resolve(target);
+    if (!fs.existsSync(resolved)) {
+      console.error(`${c.red}File Not Found:${c.reset} "${resolved}" does not exist.`);
+      return 1;
+    }
+    let bundle: ProofBundle;
+    try {
+      bundle = JSON.parse(fs.readFileSync(resolved, 'utf8')) as ProofBundle;
+    } catch (err: any) {
+      console.error(`${c.red}JSON Parse Error:${c.reset} Failed to read bundle: ${err.message}`);
+      return 1;
+    }
+
+    const summary = inspectBundle(bundle);
+    if (parsed.values.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(`\n${c.bold}${c.cyan}Proofbook Bundle Inspection${c.reset}`);
+      console.log(`${c.gray}Bundle:           ${c.reset}${resolved}`);
+      console.log(`${c.gray}Format Version:   ${c.reset}${summary.version}`);
+      console.log(`${c.gray}Network:          ${c.reset}${summary.network}`);
+      console.log(`${c.gray}Organization:     ${c.reset}${summary.org || 'N/A'}`);
+      console.log(`${c.gray}Contract ID:      ${c.reset}${summary.contractId || 'N/A'}`);
+      console.log(`${c.gray}Checkpoint ID:    ${c.reset}${summary.checkpointId ?? 'N/A'}`);
+      console.log(`${c.gray}Record ID:        ${c.reset}${summary.recordId}`);
+      console.log(`${c.gray}Created At:       ${c.reset}${summary.createdAt}`);
+      console.log(`${c.gray}Author:           ${c.reset}${summary.author}`);
+      console.log(`${c.gray}Disclosure Mode:  ${c.reset}${summary.disclosureMode}`);
+      console.log(`${c.gray}Disclosed Fields: ${c.reset}${summary.disclosedFields.join(', ') || 'none'}`);
+      console.log(`${c.gray}Merkle Depth:     ${c.reset}${summary.merklePathDepth}`);
+      console.log(`${c.gray}Approvers:        ${c.reset}${summary.approverCount}`);
+      console.log(`${c.gray}Auditors:         ${c.reset}${summary.auditors.join(', ') || 'none'}`);
+      console.log(`${c.gray}Expected Root:    ${c.reset}${summary.expectedRoot}\n`);
+    }
+    return 0;
+  }
+
+  let targets: string[] = [];
+  if (first === 'verify') {
+    targets = positionals.slice(1);
+  } else if (first && fs.existsSync(first)) {
+    targets = positionals;
   } else {
     console.error(`${c.red}Error:${c.reset} Please provide a path to a PB1 proof bundle.`);
     printHelp();
     return 1;
   }
 
-  if (!bundleFilePath) {
+  if (targets.length === 0) {
     console.error(`${c.red}Error:${c.reset} Missing path to bundle file.`);
     printHelp();
     return 1;
   }
 
-  const resolvedPath = path.resolve(bundleFilePath);
-  if (!fs.existsSync(resolvedPath)) {
-    console.error(`${c.red}File Not Found:${c.reset} "${resolvedPath}" does not exist.`);
+  const { files, missing } = collectBundleFiles(targets);
+  if (missing.length > 0) {
+    for (const m of missing) {
+      console.error(`${c.red}File Not Found:${c.reset} "${m}" does not exist.`);
+    }
     return 1;
   }
 
-  let bundle: ProofBundle;
-  try {
-    const rawContent = fs.readFileSync(resolvedPath, 'utf8');
-    bundle = JSON.parse(rawContent) as ProofBundle;
-  } catch (err: any) {
-    console.error(`${c.red}JSON Parse Error:${c.reset} Failed to read bundle: ${err.message}`);
+  if (files.length === 0) {
+    console.error(`${c.red}Error:${c.reset} No JSON bundle files found in target(s).`);
     return 1;
   }
 
-  const network = parsed.values.network || bundle.network || 'testnet';
-  const skipBlockchain =
-    Boolean(parsed.values['skip-blockchain']) ||
-    Boolean(parsed.values.offline) ||
-    network === 'standalone';
+  const auditorsToCheck: string[] = Array.isArray(parsed.values.auditor)
+    ? parsed.values.auditor
+    : parsed.values.auditor
+      ? [parsed.values.auditor]
+      : [];
 
-  const auditorsToCheck: string[] = [];
-  if (parsed.values.auditor) {
-    auditorsToCheck.push(parsed.values.auditor);
+  // Single-bundle mode preserves exact single-report output format
+  if (files.length === 1) {
+    const resolvedPath = files[0];
+    let bundle: ProofBundle;
+    try {
+      const rawContent = fs.readFileSync(resolvedPath, 'utf8');
+      bundle = JSON.parse(rawContent) as ProofBundle;
+    } catch (err: any) {
+      console.error(`${c.red}JSON Parse Error:${c.reset} Failed to read bundle: ${err.message}`);
+      return 1;
+    }
+
+    const network = parsed.values.network || bundle.network || 'testnet';
+    const skipBlockchain =
+      Boolean(parsed.values['skip-blockchain']) ||
+      Boolean(parsed.values.offline) ||
+      network === 'standalone';
+
+    const report = await verifyProofBundle(bundle, {
+      skipBlockchain,
+      contractId: parsed.values.contract,
+      rpcUrl: parsed.values['rpc-url'],
+      auditorsToCheck,
+    });
+
+    if (parsed.values.json) {
+      console.log(JSON.stringify(report, (k, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
+    } else {
+      renderTerminalReport(report, resolvedPath, bundle, {
+        verbose: Boolean(parsed.values.verbose),
+      });
+    }
+
+    return report.valid ? 0 : 1;
   }
 
-  const report = await verifyProofBundle(bundle, {
-    skipBlockchain,
-    contractId: parsed.values.contract,
-    rpcUrl: parsed.values['rpc-url'],
-    auditorsToCheck,
-  });
+  // Batch verification mode
+  const results: Array<{ file: string; valid: boolean; recordId?: string; errors: string[] }> = [];
+  for (const file of files) {
+    let bundle: ProofBundle;
+    try {
+      bundle = JSON.parse(fs.readFileSync(file, 'utf8')) as ProofBundle;
+    } catch (err: any) {
+      results.push({ file, valid: false, errors: [`JSON Parse Error: ${err.message}`] });
+      continue;
+    }
 
-  if (parsed.values.json) {
-    console.log(JSON.stringify(report, (k, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
-  } else {
-    renderTerminalReport(report, resolvedPath, bundle, {
-      verbose: Boolean(parsed.values.verbose),
+    const network = parsed.values.network || bundle.network || 'testnet';
+    const skipBlockchain =
+      Boolean(parsed.values['skip-blockchain']) ||
+      Boolean(parsed.values.offline) ||
+      network === 'standalone';
+
+    const report = await verifyProofBundle(bundle, {
+      skipBlockchain,
+      contractId: parsed.values.contract,
+      rpcUrl: parsed.values['rpc-url'],
+      auditorsToCheck,
+    });
+
+    results.push({
+      file,
+      valid: report.valid,
+      recordId: report.recordId,
+      errors: report.errors,
     });
   }
 
-  return report.valid ? 0 : 1;
+  const passedCount = results.filter((r) => r.valid).length;
+  const failedCount = results.length - passedCount;
+  const allValid = failedCount === 0;
+
+  if (parsed.values.json) {
+    console.log(
+      JSON.stringify(
+        {
+          valid: allValid,
+          total: results.length,
+          passed: passedCount,
+          failed: failedCount,
+          results,
+        },
+        null,
+        2
+      )
+    );
+  } else {
+    console.log(`\n${c.bold}${c.cyan}Proofbook PB1 Batch Verification${c.reset}`);
+    console.log(`${c.dim}${'─'.repeat(58)}${c.reset}`);
+    for (const r of results) {
+      const mark = r.valid ? `${c.green}PASS${c.reset}` : `${c.red}FAIL${c.reset}`;
+      console.log(`  ${mark}  ${path.basename(r.file)} ${c.gray}(${r.recordId || 'unknown'})${c.reset}`);
+      if (!r.valid && r.errors.length > 0) {
+        console.log(`        ${c.red}•${c.reset} ${r.errors[0]}`);
+      }
+    }
+    console.log(`${c.dim}${'─'.repeat(58)}${c.reset}`);
+    console.log(
+      `${c.bold}BATCH RESULT: ${passedCount}/${results.length} bundles verified${c.reset}\n`
+    );
+  }
+
+  return allValid ? 0 : 1;
 }
 
 // Execute when invoked directly
