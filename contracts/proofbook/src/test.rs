@@ -188,3 +188,53 @@ fn test_unauthorized_anchor_rejected_without_auth() {
     // Calling anchor_checkpoint without org auth must fail
     client.anchor_checkpoint(&org, &root, &1, &100, &200);
 }
+
+#[test]
+fn test_zero_root_rejected_and_checkpoint_count() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    client.register_org(&org);
+
+    assert_eq!(client.checkpoint_count(&org), 0);
+
+    let zero_root = BytesN::from_array(&env, &[0u8; 32]);
+    let res = client.try_anchor_checkpoint(&org, &zero_root, &1, &100, &200);
+    assert_eq!(res, Err(Ok(Error::InvalidRoot)));
+    assert_eq!(client.checkpoint_count(&org), 0);
+
+    let root1 = BytesN::from_array(&env, &[1u8; 32]);
+    client.anchor_checkpoint(&org, &root1, &5, &100, &200);
+    assert_eq!(client.checkpoint_count(&org), 1);
+
+    let root2 = BytesN::from_array(&env, &[2u8; 32]);
+    client.anchor_checkpoint(&org, &root2, &10, &200, &300);
+    assert_eq!(client.checkpoint_count(&org), 2);
+}
+
+#[test]
+fn test_extend_witness_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    let auditor = Address::generate(&env);
+    let root = BytesN::from_array(&env, &[11u8; 32]);
+
+    client.register_org(&org);
+    let cp_id = client.anchor_checkpoint(&org, &root, &3, &100, &200);
+    client.authorize_auditor(&org, &auditor);
+
+    let res_missing = client.try_extend_witness_ttl(&org, &cp_id, &auditor);
+    assert_eq!(res_missing, Err(Ok(Error::WitnessNotFound)));
+
+    client.witness_checkpoint(&org, &cp_id, &auditor, &root);
+    client.extend_witness_ttl(&org, &cp_id, &auditor);
+}

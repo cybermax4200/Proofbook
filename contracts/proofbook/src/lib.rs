@@ -3,7 +3,7 @@ use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
 };
 
-const TTL_THRESHOLD: u32 = 518_400;   // ~30 days at ~5s ledgers
+const TTL_THRESHOLD: u32 = 518_400; // ~30 days at ~5s ledgers
 const TTL_EXTEND_TO: u32 = 3_110_400; // ~180 days; clamp to network max
 
 #[contracterror]
@@ -18,6 +18,8 @@ pub enum Error {
     AuditorNotAuthorized = 6,
     RootMismatch = 7,
     AlreadyWitnessed = 8,
+    InvalidRoot = 9,
+    WitnessNotFound = 10,
 }
 
 #[contracttype]
@@ -37,10 +39,10 @@ pub struct Checkpoint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DataKey {
     Org(Address),
-    Latest(Address),                 // latest checkpoint id
+    Latest(Address), // latest checkpoint id
     Checkpoint(Address, u32),
-    Auditor(Address, Address),       // (org, auditor) -> bool
-    Witness(Address, u32, Address),  // (org, checkpoint, auditor) -> ledger seq
+    Auditor(Address, Address),      // (org, auditor) -> bool
+    Witness(Address, u32, Address), // (org, checkpoint, auditor) -> ledger seq
 }
 
 #[contract]
@@ -72,6 +74,9 @@ impl Proofbook {
         let org_key = DataKey::Org(org.clone());
         if !env.storage().persistent().has(&org_key) {
             return Err(Error::OrgNotRegistered);
+        }
+        if root == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(Error::InvalidRoot);
         }
         if record_count == 0 {
             return Err(Error::CountDecreased);
@@ -118,7 +123,8 @@ impl Proofbook {
         Self::bump(&env, &cp_key);
         Self::bump(&env, &latest_key);
 
-        env.events().publish((symbol_short!("anchor"), org, id), root);
+        env.events()
+            .publish((symbol_short!("anchor"), org, id), root);
         Ok(id)
     }
 
@@ -132,7 +138,8 @@ impl Proofbook {
         env.storage().persistent().set(&key, &true);
         Self::bump(&env, &org_key);
         Self::bump(&env, &key);
-        env.events().publish((symbol_short!("aud_auth"), org), auditor);
+        env.events()
+            .publish((symbol_short!("aud_auth"), org), auditor);
         Ok(())
     }
 
@@ -150,7 +157,8 @@ impl Proofbook {
         env.storage().persistent().set(&key, &false);
         Self::bump(&env, &org_key);
         Self::bump(&env, &key);
-        env.events().publish((symbol_short!("aud_rev"), org), auditor);
+        env.events()
+            .publish((symbol_short!("aud_rev"), org), auditor);
         Ok(())
     }
 
@@ -170,10 +178,11 @@ impl Proofbook {
         if !authorized {
             return Err(Error::AuditorNotAuthorized);
         }
+        let cp_key = DataKey::Checkpoint(org.clone(), checkpoint_id);
         let cp: Checkpoint = env
             .storage()
             .persistent()
-            .get(&DataKey::Checkpoint(org.clone(), checkpoint_id))
+            .get(&cp_key)
             .ok_or(Error::CheckpointNotFound)?;
         if cp.root != root_seen {
             return Err(Error::RootMismatch);
@@ -182,9 +191,13 @@ impl Proofbook {
         if env.storage().persistent().has(&wkey) {
             return Err(Error::AlreadyWitnessed);
         }
-        env.storage().persistent().set(&wkey, &env.ledger().sequence());
+        env.storage()
+            .persistent()
+            .set(&wkey, &env.ledger().sequence());
         Self::bump(&env, &wkey);
-        env.events().publish((symbol_short!("witness"), org, checkpoint_id), auditor);
+        Self::bump(&env, &cp_key);
+        env.events()
+            .publish((symbol_short!("witness"), org, checkpoint_id), auditor);
         Ok(())
     }
 
@@ -224,6 +237,31 @@ impl Proofbook {
             .unwrap_or(false)
     }
 
+    pub fn checkpoint_count(env: Env, org: Address) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Latest(org))
+            .unwrap_or(0)
+    }
+
+    pub fn extend_witness_ttl(
+        env: Env,
+        org: Address,
+        id: u32,
+        auditor: Address,
+    ) -> Result<(), Error> {
+        let wkey = DataKey::Witness(org.clone(), id, auditor);
+        if !env.storage().persistent().has(&wkey) {
+            return Err(Error::WitnessNotFound);
+        }
+        Self::bump(&env, &wkey);
+        let cp_key = DataKey::Checkpoint(org, id);
+        if env.storage().persistent().has(&cp_key) {
+            Self::bump(&env, &cp_key);
+        }
+        Ok(())
+    }
+
     pub fn extend_checkpoint_ttl(env: Env, org: Address, id: u32) -> Result<(), Error> {
         let cp_key = DataKey::Checkpoint(org.clone(), id);
         if !env.storage().persistent().has(&cp_key) {
@@ -242,8 +280,12 @@ impl Proofbook {
     }
 
     fn bump(env: &Env, key: &DataKey) {
-        env.storage().persistent().extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage()
+            .persistent()
+            .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
 }
 
