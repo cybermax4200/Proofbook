@@ -265,6 +265,20 @@ describe('Public Browser Verifier & Stellar Soroban Checkpoint Reader', () => {
     assert.equal(fullReport.valid, true);
     assert.equal(fullReport.onChain?.verified, true);
   });
+
+  it('rejects browser bundle missing merkle_path or with invalid expected_root', () => {
+    const noPath = structuredClone(SAMPLE_TESTNET_BUNDLE) as any;
+    delete noPath.merkle_path;
+    const r1 = verifyBundleInBrowser(noPath);
+    assert.equal(r1.valid, false);
+    assert.ok(r1.errors.some((e) => e.includes('merkle_path')));
+
+    const badRoot = structuredClone(SAMPLE_TESTNET_BUNDLE);
+    badRoot.expected_root = 'xyz-invalid-root';
+    const r2 = verifyBundleInBrowser(badRoot);
+    assert.equal(r2.valid, false);
+    assert.ok(r2.errors.some((e) => e.includes('expected_root')));
+  });
 });
 
 describe('Auditor Workspace UI Engine, Chain Linkage, Witnessing & Report Export', () => {

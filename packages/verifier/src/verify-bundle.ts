@@ -12,7 +12,20 @@ import type {
   VerificationReport,
   VerificationStep,
   ApproverSignatureInfo,
+  CheckpointChainEntry,
+  ChainLinkResult,
+  ChainVerificationReport,
 } from './types.js';
+
+const HEX_32_RE = /^(0x)?[0-9a-fA-F]{64}$/;
+
+function parseHex32(hex: string, label: string): Uint8Array {
+  if (typeof hex !== 'string' || !HEX_32_RE.test(hex)) {
+    throw new Error(`${label} must be a 64-character hex string`);
+  }
+  const clean = hex.startsWith('0x') ? hex.slice(2) : hex;
+  return Buffer.from(clean, 'hex');
+}
 
 /**
  * Recomputes the Merkle root from a leaf and an inclusion proof path.
@@ -21,10 +34,14 @@ export function evaluateMerklePath(
   leafHex: string,
   path: Array<{ side: 'left' | 'right'; hash: string }>
 ): string {
-  let current = Buffer.from(leafHex.startsWith('0x') ? leafHex.slice(2) : leafHex, 'hex');
+  let current = Buffer.from(parseHex32(leafHex, 'Merkle leaf'));
 
-  for (const step of path) {
-    const sibling = Buffer.from(step.hash.startsWith('0x') ? step.hash.slice(2) : step.hash, 'hex');
+  for (let i = 0; i < path.length; i++) {
+    const step = path[i];
+    if (!step || (step.side !== 'left' && step.side !== 'right')) {
+      throw new Error(`Invalid Merkle path step side at index ${i}: "${(step as any)?.side}"`);
+    }
+    const sibling = Buffer.from(parseHex32(step.hash, `Merkle path sibling at index ${i}`));
     if (step.side === 'left') {
       current = Buffer.from(hashInternalNode(sibling, current));
     } else {
@@ -185,9 +202,18 @@ export function verifyBundleOffline(bundle: ProofBundle): VerificationReport {
 
   // 4. Merkle Path to Expected Checkpoint Root
   let recomputedMerkleRoot = '';
-  const expectedRoot = (bundle.expected_root || '').toLowerCase();
+  const rawExpectedRoot = bundle?.expected_root || '';
+  const expectedRoot = rawExpectedRoot.replace(/^0x/i, '').toLowerCase();
 
-  if (recomputedLeaf && bundle.merkle_path) {
+  if (!Array.isArray(bundle?.merkle_path)) {
+    const msg = 'Missing or invalid merkle_path in proof bundle';
+    errors.push(msg);
+    steps.push({ name: 'Merkle Path', passed: false, message: msg });
+  } else if (!HEX_32_RE.test(rawExpectedRoot)) {
+    const msg = 'Missing or invalid expected_root in proof bundle (must be 64-character hex)';
+    errors.push(msg);
+    steps.push({ name: 'Merkle Path', passed: false, message: msg });
+  } else if (recomputedLeaf) {
     try {
       recomputedMerkleRoot = evaluateMerklePath(recomputedLeaf, bundle.merkle_path).toLowerCase();
       const pathValid = recomputedMerkleRoot === expectedRoot;
@@ -339,6 +365,118 @@ export function verifyBundleOffline(bundle: ProofBundle): VerificationReport {
     approverCountVerified,
     approverTotal,
     steps,
+    errors,
+  };
+}
+
+/**
+ * Verifies hash-chain continuity, monotonic record counts, and monotonic time periods
+ * across an ordered list of anchored checkpoints.
+ */
+export function verifyCheckpointChain(
+  checkpoints: CheckpointChainEntry[]
+): ChainVerificationReport {
+  if (!Array.isArray(checkpoints) || checkpoints.length === 0) {
+    return {
+      valid: false,
+      totalCheckpoints: 0,
+      genesisAnchored: false,
+      latestRoot: '',
+      links: [],
+      errors: ['Checkpoint chain is empty'],
+    };
+  }
+
+  const sorted = [...checkpoints].sort((a, b) => a.id - b.id);
+  const errors: string[] = [];
+  const links: ChainLinkResult[] = [];
+  const zeroRoot = '00'.repeat(32);
+
+  let genesisAnchored = false;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const cp = sorted[i];
+    const rootNorm = (cp.root || '').replace(/^0x/i, '').toLowerCase();
+    const prevRootNorm = (cp.prevRoot || '').replace(/^0x/i, '').toLowerCase();
+    const recordCount = BigInt(cp.recordCount);
+    const periodStart = BigInt(cp.periodStart);
+    const periodEnd = BigInt(cp.periodEnd);
+
+    let prevRootMatches = true;
+    let countMonotonic = true;
+    let periodMonotonic = periodEnd >= periodStart;
+    const linkErrors: string[] = [];
+
+    if (!HEX_32_RE.test(cp.root || '')) {
+      prevRootMatches = false;
+      linkErrors.push(`Checkpoint #${cp.id} has invalid root`);
+    }
+
+    if (i === 0) {
+      if (cp.id !== 1) {
+        prevRootMatches = false;
+        linkErrors.push(`Genesis checkpoint must have id 1, got ${cp.id}`);
+      } else if (prevRootNorm !== zeroRoot) {
+        prevRootMatches = false;
+        linkErrors.push(`Genesis checkpoint #1 prevRoot must be 32 zero bytes`);
+      } else {
+        genesisAnchored = true;
+      }
+      if (recordCount <= 0n) {
+        countMonotonic = false;
+        linkErrors.push(`Genesis checkpoint #1 recordCount must be positive`);
+      }
+      if (!periodMonotonic) {
+        linkErrors.push(`Checkpoint #${cp.id} periodEnd (${periodEnd}) < periodStart (${periodStart})`);
+      }
+    } else {
+      const prev = sorted[i - 1];
+      const expectedPrevRoot = (prev.root || '').replace(/^0x/i, '').toLowerCase();
+      if (cp.id !== prev.id + 1) {
+        prevRootMatches = false;
+        linkErrors.push(`Checkpoint ID gap: expected #${prev.id + 1}, got #${cp.id}`);
+      }
+      if (prevRootNorm !== expectedPrevRoot) {
+        prevRootMatches = false;
+        linkErrors.push(
+          `Chain discontinuity at checkpoint #${cp.id}: prevRoot (${prevRootNorm}) !== checkpoint #${prev.id} root (${expectedPrevRoot})`
+        );
+      }
+      if (recordCount <= BigInt(prev.recordCount)) {
+        countMonotonic = false;
+        linkErrors.push(
+          `Record count regression at checkpoint #${cp.id}: ${recordCount} <= ${prev.recordCount}`
+        );
+      }
+      if (!periodMonotonic || periodStart < BigInt(prev.periodEnd)) {
+        periodMonotonic = false;
+        linkErrors.push(
+          `Period regression at checkpoint #${cp.id}: [${periodStart}, ${periodEnd}] vs prev end ${prev.periodEnd}`
+        );
+      }
+    }
+
+    if (linkErrors.length > 0) {
+      errors.push(...linkErrors);
+    }
+
+    links.push({
+      checkpointId: cp.id,
+      prevRootMatches,
+      countMonotonic,
+      periodMonotonic,
+      valid: linkErrors.length === 0,
+      error: linkErrors.length > 0 ? linkErrors.join('; ') : undefined,
+    });
+  }
+
+  const latest = sorted[sorted.length - 1];
+  return {
+    valid: errors.length === 0,
+    totalCheckpoints: sorted.length,
+    genesisAnchored,
+    latestRoot: (latest.root || '').replace(/^0x/i, '').toLowerCase(),
+    links,
     errors,
   };
 }

@@ -12,6 +12,7 @@ import {
 } from '@proofbook/crypto';
 import {
   verifyBundleOffline,
+  verifyCheckpointChain,
   evaluateMerklePath,
   parseCheckpointData,
   ProofBundle,
@@ -281,5 +282,58 @@ describe('PB1 Bundle Verification Engine', () => {
     assert.strictEqual(parsed.prevRoot, 'bb'.repeat(32));
     assert.strictEqual(parsed.recordCount, 100n);
     assert.strictEqual(parsed.ledger, 1234567);
+  });
+
+  it('rejects bundle with missing merkle_path or invalid expected_root', () => {
+    const { bundle } = createValidBundleFixture();
+
+    const noPath = JSON.parse(JSON.stringify(bundle));
+    delete noPath.merkle_path;
+    const r1 = verifyBundleOffline(noPath);
+    assert.strictEqual(r1.valid, false);
+    assert.ok(r1.errors.some((e) => e.includes('merkle_path')));
+
+    const badRoot = JSON.parse(JSON.stringify(bundle));
+    badRoot.expected_root = 'not-a-hex-root';
+    const r2 = verifyBundleOffline(badRoot);
+    assert.strictEqual(r2.valid, false);
+    assert.ok(r2.errors.some((e) => e.includes('expected_root')));
+
+    assert.throws(
+      () => evaluateMerklePath(r1.recomputedLeaf, [{ side: 'middle' as any, hash: '11'.repeat(32) }]),
+      /Invalid Merkle path step side/
+    );
+  });
+
+  it('verifies valid checkpoint chain and rejects discontinuities or regressions', () => {
+    const root1 = 'aa'.repeat(32);
+    const root2 = 'bb'.repeat(32);
+
+    const validChain = [
+      { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 5, periodStart: 100, periodEnd: 200 },
+      { id: 2, root: root2, prevRoot: root1, recordCount: 9, periodStart: 200, periodEnd: 300 },
+    ];
+    const okReport = verifyCheckpointChain(validChain);
+    assert.strictEqual(okReport.valid, true);
+    assert.strictEqual(okReport.genesisAnchored, true);
+    assert.strictEqual(okReport.latestRoot, root2);
+
+    const badPrev = [
+      { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 5, periodStart: 100, periodEnd: 200 },
+      { id: 2, root: root2, prevRoot: 'ff'.repeat(32), recordCount: 9, periodStart: 200, periodEnd: 300 },
+    ];
+    assert.strictEqual(verifyCheckpointChain(badPrev).valid, false);
+
+    const badCount = [
+      { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 5, periodStart: 100, periodEnd: 200 },
+      { id: 2, root: root2, prevRoot: root1, recordCount: 5, periodStart: 200, periodEnd: 300 },
+    ];
+    assert.strictEqual(verifyCheckpointChain(badCount).valid, false);
+
+    const badPeriod = [
+      { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 5, periodStart: 100, periodEnd: 200 },
+      { id: 2, root: root2, prevRoot: root1, recordCount: 8, periodStart: 150, periodEnd: 300 },
+    ];
+    assert.strictEqual(verifyCheckpointChain(badPeriod).valid, false);
   });
 });

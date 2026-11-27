@@ -190,6 +190,16 @@ export const SAMPLE_TESTNET_BUNDLE: PB1ProofBundle = {
     '424931a27af0ed483bef809271e55b0ce1f29e843f654eb796faee415d480d17',
 };
 
+const HEX_32_RE = /^(0x)?[0-9a-fA-F]{64}$/;
+
+function parseHex32InBrowser(hex: string, label: string): Uint8Array {
+  if (typeof hex !== 'string' || !HEX_32_RE.test(hex)) {
+    throw new Error(`${label} must be a 64-character hex string`);
+  }
+  const clean = hex.startsWith('0x') ? hex.slice(2) : hex;
+  return hexToBytes(clean);
+}
+
 /**
  * Evaluates a Merkle inclusion path from a 32-byte leaf hex to a 32-byte root hex.
  */
@@ -197,9 +207,13 @@ export function evaluateMerklePathInBrowser(
   leafHex: string,
   path: MerkleStep[]
 ): string {
-  let current = hexToBytes(leafHex);
-  for (const step of path) {
-    const sibling = hexToBytes(step.hash);
+  let current = parseHex32InBrowser(leafHex, 'Merkle leaf');
+  for (let i = 0; i < path.length; i++) {
+    const step = path[i];
+    if (!step || (step.side !== 'left' && step.side !== 'right')) {
+      throw new Error(`Invalid Merkle path step side at index ${i}: "${(step as any)?.side}"`);
+    }
+    const sibling = parseHex32InBrowser(step.hash, `Merkle path sibling at index ${i}`);
     if (step.side === 'left') {
       current = hashInternalNodeInBrowser(sibling, current);
     } else {
@@ -422,8 +436,17 @@ export function verifyBundleInBrowser(
 
   // 5. Evaluate Merkle Path to Checkpoint Root (0x01)
   let recomputedMerkleRoot = '';
-  const expectedRoot = (bundle?.expected_root || '').toLowerCase();
-  if (recomputedLeaf && Array.isArray(bundle?.merkle_path)) {
+  const rawExpectedRoot = bundle?.expected_root || '';
+  const expectedRoot = rawExpectedRoot.replace(/^0x/i, '').toLowerCase();
+  if (!Array.isArray(bundle?.merkle_path)) {
+    const msg = 'Missing or invalid merkle_path in proof bundle';
+    errors.push(msg);
+    steps.push({ name: 'Merkle Path to Root (0x01)', passed: false, message: msg });
+  } else if (!HEX_32_RE.test(rawExpectedRoot)) {
+    const msg = 'Missing or invalid expected_root in proof bundle (must be 64-character hex)';
+    errors.push(msg);
+    steps.push({ name: 'Merkle Path to Root (0x01)', passed: false, message: msg });
+  } else if (recomputedLeaf) {
     try {
       recomputedMerkleRoot = evaluateMerklePathInBrowser(
         recomputedLeaf,

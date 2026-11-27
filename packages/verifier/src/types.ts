@@ -93,3 +93,30 @@ export interface VerifyBundleOptions {
   contractId?: string;
   auditorsToCheck?: string[];
 }
+
+export interface CheckpointChainEntry {
+  id: number;
+  root: string;
+  prevRoot: string;
+  recordCount: number | bigint;
+  periodStart: number | bigint;
+  periodEnd: number | bigint;
+}
+
+export interface ChainLinkResult {
+  checkpointId: number;
+  prevRootMatches: boolean;
+  countMonotonic: boolean;
+  periodMonotonic: boolean;
+  valid: boolean;
+  error?: string;
+}
+
+export interface ChainVerificationReport {
+  valid: boolean;
+  totalCheckpoints: number;
+  genesisAnchored: boolean;
+  latestRoot: string;
+  links: ChainLinkResult[];
+  errors: string[];
+}
