@@ -32,6 +32,7 @@ export interface WorkerStatus {
   intervalSeconds: number;
   lastRunAt: string | null;
   totalAnchored: number;
+  totalTtlsExtended: number;
   lastResults: CheckpointBuildResult[];
 }
 
@@ -235,6 +236,7 @@ export class CheckpointWorker {
       intervalSeconds: this.config.intervalSeconds,
       lastRunAt: this.lastRunAt,
       totalAnchored: this.totalAnchored,
+      totalTtlsExtended: this.totalTtlsExtended,
       lastResults: this.lastResults,
     };
   }

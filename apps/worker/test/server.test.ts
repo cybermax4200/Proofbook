@@ -98,6 +98,7 @@ describe('Worker HTTP Trigger Server', () => {
     assert.equal(res.statusCode, 200);
     const body = res.json();
     assert.equal(typeof body.totalAnchored, 'number');
+    assert.equal(typeof body.totalTtlsExtended, 'number');
     assert.equal(body.active, false);
   });
 
@@ -144,6 +145,14 @@ describe('Worker HTTP Trigger Server', () => {
       payload: {},
     });
     assert.equal(unauthRes.statusCode, 401);
+
+    const wrongLenRes = await server.inject({
+      method: 'POST',
+      url: '/checkpoints/run',
+      headers: { authorization: 'Bearer wrong' },
+      payload: {},
+    });
+    assert.equal(wrongLenRes.statusCode, 401);
 
     const authRes = await server.inject({
       method: 'POST',

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fastify, { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import { CheckpointWorker } from './worker.js';
@@ -40,7 +41,9 @@ export async function buildWorkerServer(options: BuildServerOptions): Promise<Fa
           ? apiKeyHeader.trim()
           : '';
 
-    if (token !== requiredKey) {
+    const tokenHash = crypto.createHash('sha256').update(token, 'utf8').digest();
+    const requiredHash = crypto.createHash('sha256').update(requiredKey, 'utf8').digest();
+    if (!crypto.timingSafeEqual(tokenHash, requiredHash)) {
       reply.status(401).send({
         error: 'Unauthorized',
         message: 'Valid worker API key is required for trigger endpoints',
