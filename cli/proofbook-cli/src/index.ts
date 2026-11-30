@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { verifyProofBundle, ProofBundle, VerificationReport } from '@proofbook/verifier';
+import {
+  verifyProofBundle,
+  verifyCheckpointChain,
+  ProofBundle,
+  VerificationReport,
+  CheckpointChainEntry,
+  ChainVerificationReport,
+} from '@proofbook/verifier';
 
 // ANSI terminal colors
 const isColorSupported =
@@ -26,10 +33,12 @@ ${c.bold}Proofbook PB1 Verifier CLI${c.reset}
 
 ${c.bold}USAGE:${c.reset}
   proofbook verify <path-or-dir>... [options]
+  proofbook verify-chain <path-to-checkpoints.json> [options]
   proofbook inspect <path-to-bundle.json> [options]
 
 ${c.bold}COMMANDS:${c.reset}
   verify <target>...        Verifies one or more PB1 proof bundles (files or directories)
+  verify-chain <file>       Verifies hash-chain continuity and monotonicity of checkpoints
   inspect <file>            Inspects a PB1 proof bundle metadata without network calls
 
 ${c.bold}OPTIONS:${c.reset}
@@ -48,6 +57,7 @@ ${c.bold}EXAMPLES:${c.reset}
   proofbook verify ./bundle1.json ./bundle2.json --skip-blockchain
   proofbook verify ./bundles-dir --skip-blockchain --json
   proofbook inspect ./spec/test-vectors/sample-bundle.json
+  proofbook verify-chain ./checkpoints.json --json
   proofbook verify ./bundle.json --network testnet --auditor GA...ABCD --auditor GB...EFGH
 `);
 }
@@ -311,6 +321,82 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<numb
       console.log(`${c.gray}Expected Root:    ${c.reset}${summary.expectedRoot}\n`);
     }
     return 0;
+  }
+
+  if (first === 'verify-chain') {
+    const target = positionals[1];
+    if (!target) {
+      console.error(`${c.red}Error:${c.reset} Missing path to checkpoints JSON file.`);
+      printHelp();
+      return 1;
+    }
+    const resolved = path.resolve(target);
+    if (!fs.existsSync(resolved)) {
+      console.error(`${c.red}File Not Found:${c.reset} "${resolved}" does not exist.`);
+      return 1;
+    }
+    let parsedJson: any;
+    try {
+      parsedJson = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+    } catch (err: any) {
+      console.error(`${c.red}JSON Parse Error:${c.reset} Failed to read checkpoints: ${err.message}`);
+      return 1;
+    }
+
+    const rawList: any[] = Array.isArray(parsedJson)
+      ? parsedJson
+      : Array.isArray(parsedJson?.checkpoints)
+        ? parsedJson.checkpoints
+        : [];
+
+    if (!Array.isArray(parsedJson) && !Array.isArray(parsedJson?.checkpoints)) {
+      console.error(
+        `${c.red}Format Error:${c.reset} Expected a JSON array of checkpoints or { "checkpoints": [...] }.`
+      );
+      return 1;
+    }
+
+    const entries: CheckpointChainEntry[] = rawList.map((item) => ({
+      id: Number(item.onchainId ?? item.id),
+      root: String(item.root || ''),
+      prevRoot: String(item.prevRoot ?? item.prev_root ?? ''),
+      recordCount: item.recordCount ?? item.record_count ?? 0,
+      periodStart: item.periodStart ?? item.period_start ?? 0,
+      periodEnd: item.periodEnd ?? item.period_end ?? 0,
+    }));
+
+    const report: ChainVerificationReport = verifyCheckpointChain(entries);
+
+    if (parsed.values.json) {
+      console.log(JSON.stringify(report, (k, v) => (typeof v === 'bigint' ? v.toString() : v), 2));
+    } else {
+      console.log(`\n${c.bold}${c.cyan}Proofbook Checkpoint Chain Verifier${c.reset}`);
+      console.log(`${c.gray}File:             ${c.reset}${resolved}`);
+      console.log(`${c.gray}Checkpoints:      ${c.reset}${report.totalCheckpoints}`);
+      console.log(
+        `${c.gray}Genesis Anchored: ${c.reset}${report.genesisAnchored ? `${c.green}YES${c.reset}` : `${c.red}NO${c.reset}`}`
+      );
+      console.log(`${c.gray}Latest Root:      ${c.reset}${report.latestRoot || 'N/A'}`);
+      console.log(`${c.dim}${'─'.repeat(58)}${c.reset}`);
+      for (const link of report.links) {
+        const mark = link.valid ? `${c.green}OK${c.reset}` : `${c.red}FAIL${c.reset}`;
+        console.log(
+          `${formatLeader(`Checkpoint #${link.checkpointId}`)}${mark}${link.error ? ` ${c.gray}(${link.error})${c.reset}` : ''}`
+        );
+      }
+      console.log(`${c.dim}${'─'.repeat(58)}${c.reset}`);
+      if (report.valid) {
+        console.log(`${c.bold}CHAIN RESULT: ${c.green}VERIFIED ✓${c.reset}\n`);
+      } else {
+        console.log(`${c.bold}CHAIN RESULT: ${c.red}FAILED ✗${c.reset}\n`);
+        for (const err of report.errors) {
+          console.log(`  ${c.red}•${c.reset} ${err}`);
+        }
+        console.log();
+      }
+    }
+
+    return report.valid ? 0 : 1;
   }
 
   let targets: string[] = [];

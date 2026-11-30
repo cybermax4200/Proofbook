@@ -162,4 +162,65 @@ describe('Proofbook CLI', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('verifies checkpoint chains with verify-chain command', async () => {
+    const root1 = 'aa'.repeat(32);
+    const root2 = 'bb'.repeat(32);
+    const arrayFile = path.join(os.tmpdir(), `pb-chain-arr-${Date.now()}.json`);
+    const apiFile = path.join(os.tmpdir(), `pb-chain-api-${Date.now()}.json`);
+    const badFile = path.join(os.tmpdir(), `pb-chain-bad-${Date.now()}.json`);
+
+    fs.writeFileSync(
+      arrayFile,
+      JSON.stringify([
+        { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 3, periodStart: 100, periodEnd: 200 },
+        { id: 2, root: root2, prevRoot: root1, recordCount: 7, periodStart: 200, periodEnd: 300 },
+      ])
+    );
+
+    fs.writeFileSync(
+      apiFile,
+      JSON.stringify({
+        checkpoints: [
+          {
+            id: 'cp_1',
+            onchainId: 1,
+            root: root1,
+            prevRoot: '00'.repeat(32),
+            recordCount: 3,
+            periodStart: '2026-11-01T00:00:00Z',
+            periodEnd: '2026-11-01T01:00:00Z',
+          },
+          {
+            id: 'cp_2',
+            onchainId: 2,
+            root: root2,
+            prevRoot: root1,
+            recordCount: 7,
+            periodStart: '2026-11-01T01:00:00Z',
+            periodEnd: '2026-11-01T02:00:00Z',
+          },
+        ],
+      })
+    );
+
+    fs.writeFileSync(
+      badFile,
+      JSON.stringify([
+        { id: 1, root: root1, prevRoot: '00'.repeat(32), recordCount: 3, periodStart: 100, periodEnd: 200 },
+        { id: 2, root: root2, prevRoot: 'cc'.repeat(32), recordCount: 7, periodStart: 200, periodEnd: 300 },
+      ])
+    );
+
+    try {
+      assert.strictEqual(await main(['verify-chain', arrayFile]), 0);
+      assert.strictEqual(await main(['verify-chain', apiFile, '--json']), 0);
+      assert.strictEqual(await main(['verify-chain', badFile]), 1);
+      assert.strictEqual(await main(['verify-chain', './does-not-exist-chain.json']), 1);
+    } finally {
+      fs.unlinkSync(arrayFile);
+      fs.unlinkSync(apiFile);
+      fs.unlinkSync(badFile);
+    }
+  });
 });
