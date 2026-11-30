@@ -137,14 +137,22 @@ export function verifyBundleOffline(bundle: ProofBundle): VerificationReport {
     }
 
     // Determine field root
+    const normalizedExpectedFieldRoot = record.field_root
+      ? record.field_root.replace(/^0x/i, '').toLowerCase()
+      : '';
+
     if (isSelectiveDisclosure) {
       // Selective disclosure with field proofs
       if (!record.field_root) {
         const msg = 'Selective disclosure bundle is missing record.field_root';
         errors.push(msg);
         allCommitmentsValid = false;
+      } else if (!HEX_32_RE.test(record.field_root)) {
+        const msg = 'Selective disclosure bundle has invalid record.field_root (must be 64-character hex)';
+        errors.push(msg);
+        allCommitmentsValid = false;
       }
-      recomputedFieldRoot = allCommitmentsValid ? record.field_root || '' : '';
+      recomputedFieldRoot = allCommitmentsValid ? normalizedExpectedFieldRoot : '';
       steps.push({
         name: 'Field Commitments (Selective Disclosure)',
         passed: allCommitmentsValid && Boolean(recomputedFieldRoot),
@@ -158,7 +166,7 @@ export function verifyBundleOffline(bundle: ProofBundle): VerificationReport {
         const computed = computeFieldRoot(disclosedFields, salts);
         recomputedFieldRoot = computed.rootHex;
 
-        if (record.field_root && record.field_root.toLowerCase() !== recomputedFieldRoot.toLowerCase()) {
+        if (normalizedExpectedFieldRoot && normalizedExpectedFieldRoot !== recomputedFieldRoot.toLowerCase()) {
           const msg = `Computed field root (${recomputedFieldRoot}) does not match expected record.field_root (${record.field_root})`;
           errors.push(msg);
           steps.push({ name: 'Field Root Match', passed: false, message: msg });
@@ -369,6 +377,26 @@ export function verifyBundleOffline(bundle: ProofBundle): VerificationReport {
   };
 }
 
+function parsePeriodTimestamp(val: number | bigint | string): bigint | null {
+  if (typeof val === 'bigint') {
+    return val;
+  }
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? BigInt(Math.trunc(val)) : null;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      return BigInt(trimmed);
+    }
+    const ms = Date.parse(trimmed);
+    if (!Number.isNaN(ms)) {
+      return BigInt(Math.floor(ms / 1000));
+    }
+  }
+  return null;
+}
+
 /**
  * Verifies hash-chain continuity, monotonic record counts, and monotonic time periods
  * across an ordered list of anchored checkpoints.
@@ -399,17 +427,26 @@ export function verifyCheckpointChain(
     const rootNorm = (cp.root || '').replace(/^0x/i, '').toLowerCase();
     const prevRootNorm = (cp.prevRoot || '').replace(/^0x/i, '').toLowerCase();
     const recordCount = BigInt(cp.recordCount);
-    const periodStart = BigInt(cp.periodStart);
-    const periodEnd = BigInt(cp.periodEnd);
+    const periodStart = parsePeriodTimestamp(cp.periodStart);
+    const periodEnd = parsePeriodTimestamp(cp.periodEnd);
 
     let prevRootMatches = true;
     let countMonotonic = true;
-    let periodMonotonic = periodEnd >= periodStart;
+    let periodMonotonic =
+      periodStart !== null && periodEnd !== null && periodEnd >= periodStart;
     const linkErrors: string[] = [];
 
     if (!HEX_32_RE.test(cp.root || '')) {
       prevRootMatches = false;
       linkErrors.push(`Checkpoint #${cp.id} has invalid root`);
+    } else if (rootNorm === zeroRoot) {
+      prevRootMatches = false;
+      linkErrors.push(`Checkpoint #${cp.id} root cannot be 32 zero bytes`);
+    }
+
+    if (periodStart === null || periodEnd === null) {
+      periodMonotonic = false;
+      linkErrors.push(`Checkpoint #${cp.id} has invalid periodStart or periodEnd timestamp`);
     }
 
     if (i === 0) {
@@ -426,7 +463,7 @@ export function verifyCheckpointChain(
         countMonotonic = false;
         linkErrors.push(`Genesis checkpoint #1 recordCount must be positive`);
       }
-      if (!periodMonotonic) {
+      if (periodStart !== null && periodEnd !== null && !periodMonotonic) {
         linkErrors.push(`Checkpoint #${cp.id} periodEnd (${periodEnd}) < periodStart (${periodStart})`);
       }
     } else {
@@ -448,10 +485,17 @@ export function verifyCheckpointChain(
           `Record count regression at checkpoint #${cp.id}: ${recordCount} <= ${prev.recordCount}`
         );
       }
-      if (!periodMonotonic || periodStart < BigInt(prev.periodEnd)) {
+      const prevPeriodEnd = parsePeriodTimestamp(prev.periodEnd);
+      if (
+        periodStart === null ||
+        periodEnd === null ||
+        prevPeriodEnd === null ||
+        !periodMonotonic ||
+        periodStart < prevPeriodEnd
+      ) {
         periodMonotonic = false;
         linkErrors.push(
-          `Period regression at checkpoint #${cp.id}: [${periodStart}, ${periodEnd}] vs prev end ${prev.periodEnd}`
+          `Period regression at checkpoint #${cp.id}: [${cp.periodStart}, ${cp.periodEnd}] vs prev end ${prev.periodEnd}`
         );
       }
     }

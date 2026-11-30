@@ -99,8 +99,8 @@ export interface CheckpointChainEntry {
   root: string;
   prevRoot: string;
   recordCount: number | bigint;
-  periodStart: number | bigint;
-  periodEnd: number | bigint;
+  periodStart: number | bigint | string;
+  periodEnd: number | bigint | string;
 }
 
 export interface ChainLinkResult {

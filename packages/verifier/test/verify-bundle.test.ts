@@ -336,4 +336,70 @@ describe('PB1 Bundle Verification Engine', () => {
     ];
     assert.strictEqual(verifyCheckpointChain(badPeriod).valid, false);
   });
+
+  it('rejects all-zero root and supports ISO-8601 period timestamps in verifyCheckpointChain', () => {
+    const root1 = 'aa'.repeat(32);
+    const root2 = 'bb'.repeat(32);
+
+    const zeroRootChain = [
+      { id: 1, root: '00'.repeat(32), prevRoot: '00'.repeat(32), recordCount: 1, periodStart: 100, periodEnd: 200 },
+    ];
+    const zeroReport = verifyCheckpointChain(zeroRootChain);
+    assert.strictEqual(zeroReport.valid, false);
+    assert.ok(zeroReport.errors.some((e) => e.includes('32 zero bytes')));
+
+    const isoValid = [
+      {
+        id: 1,
+        root: root1,
+        prevRoot: '00'.repeat(32),
+        recordCount: 2,
+        periodStart: '2026-11-01T00:00:00Z',
+        periodEnd: '2026-11-01T01:00:00Z',
+      },
+      {
+        id: 2,
+        root: root2,
+        prevRoot: root1,
+        recordCount: 5,
+        periodStart: '2026-11-01T01:00:00Z',
+        periodEnd: '2026-11-01T02:00:00Z',
+      },
+    ];
+    assert.strictEqual(verifyCheckpointChain(isoValid).valid, true);
+
+    const isoRegression = [
+      isoValid[0],
+      {
+        id: 2,
+        root: root2,
+        prevRoot: root1,
+        recordCount: 5,
+        periodStart: '2026-11-01T00:30:00Z',
+        periodEnd: '2026-11-01T02:00:00Z',
+      },
+    ];
+    assert.strictEqual(verifyCheckpointChain(isoRegression).valid, false);
+
+    const invalidTimestamp = [
+      {
+        id: 1,
+        root: root1,
+        prevRoot: '00'.repeat(32),
+        recordCount: 2,
+        periodStart: 'not-a-timestamp',
+        periodEnd: '2026-11-01T01:00:00Z',
+      },
+    ];
+    const invalidTsReport = verifyCheckpointChain(invalidTimestamp);
+    assert.strictEqual(invalidTsReport.valid, false);
+    assert.ok(invalidTsReport.errors.some((e) => e.includes('invalid periodStart or periodEnd')));
+  });
+
+  it('normalizes 0x-prefixed record.field_root in verifyBundleOffline', () => {
+    const { bundle } = createValidBundleFixture();
+    bundle.record.field_root = `0x${bundle.record.field_root}`;
+    const report = verifyBundleOffline(bundle);
+    assert.strictEqual(report.valid, true);
+  });
 });
