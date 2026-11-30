@@ -40,6 +40,7 @@ export interface SorobanAnchorClient {
   anchorCheckpoint(params: AnchorCheckpointParams): Promise<AnchorResult>;
   getLatestCheckpoint(orgAddress: string): Promise<OnChainCheckpoint | null>;
   extendCheckpointTtl?(orgAddress: string, checkpointId: number): Promise<void>;
+  extendWitnessTtl?(orgAddress: string, checkpointId: number, auditorAddress: string): Promise<void>;
 }
 
 export interface StellarSorobanClientOptions {
@@ -99,7 +100,28 @@ export class StellarSorobanAnchorClient implements SorobanAnchorClient {
     const feePayer = feePayerKeypair || this.feePayer || orgKeypair;
     const orgAddressScVal = new StellarSdk.Address(orgKeypair.publicKey()).toScVal();
 
-    // Check if already registered first via simulation
+    // Check if already registered first via read-only is_org_registered query,
+    // falling back to register_org simulation for older contracts.
+    try {
+      const feePayerAcc = await this.getAccount(feePayer.publicKey());
+      const queryTx = new StellarSdk.TransactionBuilder(feePayerAcc, {
+        fee: '1000000',
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(this.contract.call('is_org_registered', orgAddressScVal))
+        .setTimeout(60)
+        .build();
+
+      const querySim = await this.server.simulateTransaction(queryTx);
+      if (StellarSdk.rpc.Api.isSimulationSuccess(querySim) && querySim.result?.retval) {
+        if (Boolean(StellarSdk.scValToNative(querySim.result.retval))) {
+          return { alreadyRegistered: true };
+        }
+      }
+    } catch {
+      // Fallback to register_org simulation below
+    }
+
     try {
       const feePayerAcc = await this.getAccount(feePayer.publicKey());
       const checkTx = new StellarSdk.TransactionBuilder(feePayerAcc, {
@@ -263,6 +285,31 @@ export class StellarSorobanAnchorClient implements SorobanAnchorClient {
     preparedTx.sign(this.feePayer);
     await this.sendAndPoll(preparedTx);
   }
+
+  async extendWitnessTtl(
+    orgAddress: string,
+    checkpointId: number,
+    auditorAddress: string
+  ): Promise<void> {
+    if (!this.feePayer) {
+      return;
+    }
+    const feePayerAcc = await this.getAccount(this.feePayer.publicKey());
+    const orgAddressScVal = new StellarSdk.Address(orgAddress).toScVal();
+    const idScVal = StellarSdk.nativeToScVal(checkpointId, { type: 'u32' });
+    const auditorScVal = new StellarSdk.Address(auditorAddress).toScVal();
+    const tx = new StellarSdk.TransactionBuilder(feePayerAcc, {
+      fee: '1000000',
+      networkPassphrase: this.networkPassphrase,
+    })
+      .addOperation(this.contract.call('extend_witness_ttl', orgAddressScVal, idScVal, auditorScVal))
+      .setTimeout(60)
+      .build();
+
+    const preparedTx = await this.server.prepareTransaction(tx);
+    preparedTx.sign(this.feePayer);
+    await this.sendAndPoll(preparedTx);
+  }
 }
 
 /**
@@ -272,10 +319,19 @@ export class MockSorobanAnchorClient implements SorobanAnchorClient {
   public registeredOrgs = new Set<string>();
   public checkpointsByOrg = new Map<string, OnChainCheckpoint[]>();
   public extendedTtls: Array<{ orgAddress: string; checkpointId: number }> = [];
+  public extendedWitnessTtls: Array<{ orgAddress: string; checkpointId: number; auditorAddress: string }> = [];
   public currentLedger = 1000000;
 
   async extendCheckpointTtl(orgAddress: string, checkpointId: number): Promise<void> {
     this.extendedTtls.push({ orgAddress, checkpointId });
+  }
+
+  async extendWitnessTtl(
+    orgAddress: string,
+    checkpointId: number,
+    auditorAddress: string
+  ): Promise<void> {
+    this.extendedWitnessTtls.push({ orgAddress, checkpointId, auditorAddress });
   }
 
   async registerOrg(orgKeypair: StellarSdk.Keypair): Promise<{ txHash?: string; alreadyRegistered?: boolean }> {
@@ -297,6 +353,16 @@ export class MockSorobanAnchorClient implements SorobanAnchorClient {
       throw new Error('OrgNotRegistered: Organization must be registered before anchoring');
     }
 
+    const cleanRoot = params.rootHex.replace(/^0x/i, '').toLowerCase();
+    if (cleanRoot === '00'.repeat(32)) {
+      throw new Error('InvalidRoot: Merkle root cannot be 32 zero bytes');
+    }
+
+    const recordCount = BigInt(params.recordCount);
+    if (recordCount <= 0n) {
+      throw new Error('CountDecreased: record_count must be positive');
+    }
+
     const periodStart = BigInt(params.periodStart);
     const periodEnd = BigInt(params.periodEnd);
     if (periodEnd < periodStart) {
@@ -309,8 +375,8 @@ export class MockSorobanAnchorClient implements SorobanAnchorClient {
 
     if (orgCps.length > 0) {
       const prev = orgCps[orgCps.length - 1];
-      if (BigInt(params.recordCount) < prev.recordCount) {
-        throw new Error('CountDecreased: record_count must be cumulative and non-decreasing');
+      if (recordCount <= prev.recordCount) {
+        throw new Error('CountDecreased: record_count must be cumulative and strictly increasing');
       }
       if (periodStart < prev.periodEnd) {
         throw new Error('PeriodRegression: period_start must be >= previous period_end');

@@ -8,6 +8,7 @@ import {
   users,
   userKeys,
   records,
+  checkpointWitnesses,
 } from '@proofbook/api';
 import { computeRecordLeafHex, generateEd25519Keypair } from '@proofbook/crypto';
 import { MockSorobanAnchorClient } from '../src/soroban.js';
@@ -129,13 +130,46 @@ describe('CheckpointWorker Multi-Org & Interval Runner', () => {
     assert.equal(worker.getStatus().active, false);
   });
 
-  test('extendTtlForActiveOrgs extends TTL for anchored checkpoints', async () => {
+  test('extendTtlForActiveOrgs extends TTL for all anchored checkpoints and witnesses', async () => {
     await addApprovedRecord(orgAId, 1);
-    await worker.processAllOrgs();
+    const first = await worker.processAllOrgs();
+    assert.equal(first.length, 1);
+
+    await addApprovedRecord(orgAId, 2);
+    const second = await worker.processAllOrgs();
+    assert.equal(second.length, 1);
+
+    const auditorAddress = 'GBHTYTJUH6BFBVER5OHDLLYYW4KOYH6J6L7WZVIAWH74H7FSOQCEZHI5';
+    await dbHandle.db.insert(checkpointWitnesses).values({
+      id: 'wit_' + crypto.randomUUID().replace(/-/g, ''),
+      checkpointId: first[0].checkpointId,
+      auditorAddress,
+      txHash: 'tx_wit_1',
+      ledger: 1000010,
+    });
 
     const extended = await worker.extendTtlForActiveOrgs();
-    assert.equal(extended, 1);
-    assert.equal(mockAnchor.extendedTtls.length, 1);
+    assert.equal(extended, 3);
+    assert.equal(mockAnchor.extendedTtls.length, 2);
     assert.equal(mockAnchor.extendedTtls[0].checkpointId, 1);
+    assert.equal(mockAnchor.extendedTtls[1].checkpointId, 2);
+    assert.equal(mockAnchor.extendedWitnessTtls.length, 1);
+    assert.equal(mockAnchor.extendedWitnessTtls[0].checkpointId, 1);
+    assert.equal(mockAnchor.extendedWitnessTtls[0].auditorAddress, auditorAddress);
+    assert.ok(worker.getStatus().lastTtlExtendAt);
+  });
+
+  test('tracks totalErrors and lastError when anchoring fails for an org', async () => {
+    await addApprovedRecord(orgAId, 1);
+    mockAnchor.anchorCheckpoint = async () => {
+      throw new Error('Simulated Soroban RPC failure');
+    };
+
+    const results = await worker.processAllOrgs();
+    assert.equal(results.length, 0);
+
+    const status = worker.getStatus();
+    assert.equal(status.totalErrors, 1);
+    assert.match(status.lastError || '', /Simulated Soroban RPC failure/);
   });
 });

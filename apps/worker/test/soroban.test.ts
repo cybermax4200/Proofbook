@@ -110,4 +110,61 @@ describe('MockSorobanAnchorClient Contract Semantics', () => {
     assert.equal(latest.prevRoot, root1);
     assert.equal(latest.recordCount, 7n);
   });
+
+  test('enforces InvalidRoot, zero recordCount, and strict count advancement', async () => {
+    const client = new MockSorobanAnchorClient();
+    const org = StellarSdk.Keypair.random();
+    await client.registerOrg(org);
+
+    // Zero root rejected
+    await assert.rejects(
+      async () => {
+        await client.anchorCheckpoint({
+          orgKeypair: org,
+          rootHex: '00'.repeat(32),
+          recordCount: 1,
+          periodStart: 1000,
+          periodEnd: 2000,
+        });
+      },
+      /InvalidRoot/
+    );
+
+    // Zero recordCount rejected
+    await assert.rejects(
+      async () => {
+        await client.anchorCheckpoint({
+          orgKeypair: org,
+          rootHex: 'aa'.repeat(32),
+          recordCount: 0,
+          periodStart: 1000,
+          periodEnd: 2000,
+        });
+      },
+      /CountDecreased/
+    );
+
+    // Checkpoint 1 succeeds
+    await client.anchorCheckpoint({
+      orgKeypair: org,
+      rootHex: 'aa'.repeat(32),
+      recordCount: 5,
+      periodStart: 1000,
+      periodEnd: 2000,
+    });
+
+    // Equal recordCount in checkpoint 2 rejected
+    await assert.rejects(
+      async () => {
+        await client.anchorCheckpoint({
+          orgKeypair: org,
+          rootHex: 'bb'.repeat(32),
+          recordCount: 5,
+          periodStart: 2000,
+          periodEnd: 3000,
+        });
+      },
+      /CountDecreased/
+    );
+  });
 });

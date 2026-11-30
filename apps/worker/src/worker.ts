@@ -1,11 +1,12 @@
 import * as StellarSdk from '@stellar/stellar-sdk';
-import { eq, desc } from 'drizzle-orm';
+import { eq, asc } from 'drizzle-orm';
 import {
   AppDatabase,
   DatabaseHandle,
   createDatabase,
   orgs,
   checkpoints,
+  checkpointWitnesses,
 } from '@proofbook/api';
 import {
   SorobanAnchorClient,
@@ -31,8 +32,11 @@ export interface WorkerStatus {
   active: boolean;
   intervalSeconds: number;
   lastRunAt: string | null;
+  lastTtlExtendAt: string | null;
   totalAnchored: number;
   totalTtlsExtended: number;
+  totalErrors: number;
+  lastError: string | null;
   lastResults: CheckpointBuildResult[];
 }
 
@@ -48,8 +52,11 @@ export class CheckpointWorker {
   private ttlTimer: NodeJS.Timeout | null = null;
   private isProcessing = false;
   private lastRunAt: string | null = null;
+  private lastTtlExtendAt: string | null = null;
   private totalAnchored = 0;
   private totalTtlsExtended = 0;
+  private totalErrors = 0;
+  private lastError: string | null = null;
   private lastResults: CheckpointBuildResult[] = [];
 
   constructor(options: CheckpointWorkerOptions = {}) {
@@ -139,6 +146,8 @@ export class CheckpointWorker {
             );
           }
         } catch (err: any) {
+          this.totalErrors += 1;
+          this.lastError = err?.message || String(err);
           console.error(`[Worker] Failed anchoring checkpoint for org ${org.id}:`, err);
         }
       }
@@ -153,10 +162,10 @@ export class CheckpointWorker {
   }
 
   /**
-   * Extends Soroban state TTL for all organizations' active checkpoints.
+   * Extends Soroban state TTL for all organizations' active checkpoints and witnesses.
    */
   async extendTtlForActiveOrgs(): Promise<number> {
-    if (!this.anchorClient.extendCheckpointTtl) {
+    if (!this.anchorClient.extendCheckpointTtl && !this.anchorClient.extendWitnessTtl) {
       return 0;
     }
 
@@ -164,24 +173,56 @@ export class CheckpointWorker {
     const allOrgs = await this.db.select().from(orgs);
     for (const org of allOrgs) {
       if (!org.stellarAddress) continue;
-      const latestCpRows = await this.db
+      const orgCheckpoints = await this.db
         .select()
         .from(checkpoints)
         .where(eq(checkpoints.orgId, org.id))
-        .orderBy(desc(checkpoints.onchainId))
-        .limit(1);
+        .orderBy(asc(checkpoints.onchainId));
 
-      const cp = latestCpRows[0];
-      if (cp && cp.onchainId) {
-        try {
-          await this.anchorClient.extendCheckpointTtl(org.stellarAddress, cp.onchainId);
-          extendedCount += 1;
-          this.totalTtlsExtended += 1;
-        } catch (err) {
-          console.error(`[Worker] Failed extending TTL for org ${org.id} cp #${cp.onchainId}:`, err);
+      for (const cp of orgCheckpoints) {
+        if (!cp.onchainId) continue;
+
+        if (this.anchorClient.extendCheckpointTtl) {
+          try {
+            await this.anchorClient.extendCheckpointTtl(org.stellarAddress, cp.onchainId);
+            extendedCount += 1;
+            this.totalTtlsExtended += 1;
+          } catch (err: any) {
+            this.totalErrors += 1;
+            this.lastError = err?.message || String(err);
+            console.error(`[Worker] Failed extending TTL for org ${org.id} cp #${cp.onchainId}:`, err);
+          }
+        }
+
+        if (this.anchorClient.extendWitnessTtl) {
+          const witnesses = await this.db
+            .select()
+            .from(checkpointWitnesses)
+            .where(eq(checkpointWitnesses.checkpointId, cp.id));
+
+          for (const w of witnesses) {
+            try {
+              await this.anchorClient.extendWitnessTtl(
+                org.stellarAddress,
+                cp.onchainId,
+                w.auditorAddress
+              );
+              extendedCount += 1;
+              this.totalTtlsExtended += 1;
+            } catch (err: any) {
+              this.totalErrors += 1;
+              this.lastError = err?.message || String(err);
+              console.error(
+                `[Worker] Failed extending witness TTL for org ${org.id} cp #${cp.onchainId} auditor ${w.auditorAddress}:`,
+                err
+              );
+            }
+          }
         }
       }
     }
+
+    this.lastTtlExtendAt = new Date().toISOString();
     return extendedCount;
   }
 
@@ -235,8 +276,11 @@ export class CheckpointWorker {
       active: this.timer !== null,
       intervalSeconds: this.config.intervalSeconds,
       lastRunAt: this.lastRunAt,
+      lastTtlExtendAt: this.lastTtlExtendAt,
       totalAnchored: this.totalAnchored,
       totalTtlsExtended: this.totalTtlsExtended,
+      totalErrors: this.totalErrors,
+      lastError: this.lastError,
       lastResults: this.lastResults,
     };
   }
