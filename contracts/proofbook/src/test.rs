@@ -238,3 +238,29 @@ fn test_extend_witness_ttl() {
     client.witness_checkpoint(&org, &cp_id, &auditor, &root);
     client.extend_witness_ttl(&org, &cp_id, &auditor);
 }
+
+#[test]
+fn test_is_org_registered_and_extend_auditor_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    let auditor = Address::generate(&env);
+
+    assert!(!client.is_org_registered(&org));
+    client.register_org(&org);
+    assert!(client.is_org_registered(&org));
+
+    let res_unauth = client.try_extend_auditor_ttl(&org, &auditor);
+    assert_eq!(res_unauth, Err(Ok(Error::AuditorNotAuthorized)));
+
+    client.authorize_auditor(&org, &auditor);
+    client.extend_auditor_ttl(&org, &auditor);
+
+    client.revoke_auditor(&org, &auditor);
+    let res_revoked = client.try_extend_auditor_ttl(&org, &auditor);
+    assert_eq!(res_revoked, Err(Ok(Error::AuditorNotAuthorized)));
+}

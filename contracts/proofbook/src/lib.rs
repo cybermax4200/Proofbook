@@ -230,6 +230,10 @@ impl Proofbook {
             .get(&DataKey::Witness(org, id, auditor))
     }
 
+    pub fn is_org_registered(env: Env, org: Address) -> bool {
+        env.storage().persistent().has(&DataKey::Org(org))
+    }
+
     pub fn is_authorized_auditor(env: Env, org: Address, auditor: Address) -> bool {
         env.storage()
             .persistent()
@@ -242,6 +246,20 @@ impl Proofbook {
             .persistent()
             .get(&DataKey::Latest(org))
             .unwrap_or(0)
+    }
+
+    pub fn extend_auditor_ttl(env: Env, org: Address, auditor: Address) -> Result<(), Error> {
+        let key = DataKey::Auditor(org.clone(), auditor);
+        let authorized: bool = env.storage().persistent().get(&key).unwrap_or(false);
+        if !authorized {
+            return Err(Error::AuditorNotAuthorized);
+        }
+        Self::bump(&env, &key);
+        let org_key = DataKey::Org(org);
+        if env.storage().persistent().has(&org_key) {
+            Self::bump(&env, &org_key);
+        }
+        Ok(())
     }
 
     pub fn extend_witness_ttl(
