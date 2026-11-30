@@ -251,71 +251,90 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         }
       }
 
-      // 5. Store ciphertext in storage provider
+      // 5. Store ciphertext and evidence blobs in storage provider before DB transaction
       const storageKey = `records/${orgId}/${recordId}.bin`;
       const ciphertextRef = await storage.put(storageKey, body.ciphertext);
 
-      // 6. Monotonic sequence number for organization
-      const lastRecord = await request.db
-        .select({ seqNo: records.seqNo })
-        .from(records)
-        .where(eq(records.orgId, orgId))
-        .orderBy(desc(records.seqNo))
-        .limit(1);
-
-      const seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
-
-      // 7. Persist record
-      await request.db.insert(records).values({
-        id: recordId,
-        orgId,
-        type,
-        authorKeyId: authorKey.id,
-        status: initialStatus,
-        leafHash: computedLeafHex,
-        fieldRoot: body.fieldRoot.replace(/^0x/, '').toLowerCase(),
-        ciphertextRef,
-        seqNo,
-        createdAt,
-      });
-
-      // 8. Persist author signature
-      const sigId = 'sig_' + crypto.randomUUID().replace(/-/g, '');
-      const rawSig = body.authorSignature.replace(/^0x/, '').toLowerCase();
-      await request.db.insert(recordSignatures).values({
-        id: sigId,
-        recordId,
-        keyId: authorKey.id,
-        kind: 'author',
-        signature: rawSig,
-      });
-
-      // 9. Persist any inline evidence attachments
-      const savedEvidence = [];
+      const preparedEvidenceWithRefs: Array<{
+        id: string;
+        sha256: string;
+        ciphertextRef: string;
+      }> = [];
       for (const ev of preparedEvidence) {
         const evStorageKey = `evidence/${orgId}/${recordId}/${ev.id}.bin`;
         const evCiphertextRef = await storage.put(evStorageKey, ev.ciphertext);
-        await request.db.insert(evidence).values({
+        preparedEvidenceWithRefs.push({
           id: ev.id,
-          recordId,
-          sha256: ev.sha256,
-          ciphertextRef: evCiphertextRef,
-        });
-        savedEvidence.push({
-          id: ev.id,
-          recordId,
           sha256: ev.sha256,
           ciphertextRef: evCiphertextRef,
         });
       }
 
-      // 10. Log audit trail entry
-      await request.db.insert(auditLogs).values({
-        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-        orgId,
-        recordId,
-        actorId: userId,
-        action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
+      // 6-10. Compute monotonic seqNo and persist record, signature, evidence, and audit log atomically
+      const sigId = 'sig_' + crypto.randomUUID().replace(/-/g, '');
+      const rawSig = body.authorSignature.replace(/^0x/, '').toLowerCase();
+      const normalizedFieldRoot = body.fieldRoot.replace(/^0x/, '').toLowerCase();
+      let seqNo = 1;
+      const savedEvidence: Array<{
+        id: string;
+        recordId: string;
+        sha256: string;
+        ciphertextRef: string;
+      }> = [];
+
+      await request.db.transaction(async (tx) => {
+        const lastRecord = await tx
+          .select({ seqNo: records.seqNo })
+          .from(records)
+          .where(eq(records.orgId, orgId))
+          .orderBy(desc(records.seqNo))
+          .limit(1);
+
+        seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
+
+        await tx.insert(records).values({
+          id: recordId,
+          orgId,
+          type,
+          authorKeyId: authorKey.id,
+          status: initialStatus,
+          leafHash: computedLeafHex,
+          fieldRoot: normalizedFieldRoot,
+          ciphertextRef,
+          seqNo,
+          createdAt,
+        });
+
+        await tx.insert(recordSignatures).values({
+          id: sigId,
+          recordId,
+          keyId: authorKey.id,
+          kind: 'author',
+          signature: rawSig,
+        });
+
+        for (const ev of preparedEvidenceWithRefs) {
+          await tx.insert(evidence).values({
+            id: ev.id,
+            recordId,
+            sha256: ev.sha256,
+            ciphertextRef: ev.ciphertextRef,
+          });
+          savedEvidence.push({
+            id: ev.id,
+            recordId,
+            sha256: ev.sha256,
+            ciphertextRef: ev.ciphertextRef,
+          });
+        }
+
+        await tx.insert(auditLogs).values({
+          id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+          orgId,
+          recordId,
+          actorId: userId,
+          action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
+        });
       });
 
       return reply.status(201).send({
@@ -489,30 +508,32 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         });
       }
 
-      // 6. Store approver co-signature and mark record as approved
+      // 6. Store approver co-signature, mark record as approved, and log audit entry atomically
       const sigId = 'sig_' + crypto.randomUUID().replace(/-/g, '');
       const rawSig = approverSignature.replace(/^0x/, '').toLowerCase();
-
-      await request.db.insert(recordSignatures).values({
-        id: sigId,
-        recordId,
-        keyId: checkerKey.id,
-        kind: 'approver',
-        signature: rawSig,
-      });
-
       const approvedAt = new Date();
-      await request.db
-        .update(records)
-        .set({ status: 'approved', approvedAt })
-        .where(eq(records.id, recordId));
 
-      await request.db.insert(auditLogs).values({
-        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-        orgId,
-        recordId,
-        actorId: userId,
-        action: 'record.approved',
+      await request.db.transaction(async (tx) => {
+        await tx.insert(recordSignatures).values({
+          id: sigId,
+          recordId,
+          keyId: checkerKey.id,
+          kind: 'approver',
+          signature: rawSig,
+        });
+
+        await tx
+          .update(records)
+          .set({ status: 'approved', approvedAt })
+          .where(eq(records.id, recordId));
+
+        await tx.insert(auditLogs).values({
+          id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+          orgId,
+          recordId,
+          actorId: userId,
+          action: 'record.approved',
+        });
       });
 
       const updatedRecordRows = await request.db.select().from(records).where(eq(records.id, recordId));
@@ -568,24 +589,26 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
       }
 
       const rejectedAt = new Date();
-      await request.db
-        .update(records)
-        .set({
-          status: 'rejected',
-          rejectedAt,
-          rejectionReason: reason,
-          rejectedByUserId: userId,
-        })
-        .where(eq(records.id, recordId));
-
       const auditLogId = 'aud_' + crypto.randomUUID().replace(/-/g, '');
-      await request.db.insert(auditLogs).values({
-        id: auditLogId,
-        orgId,
-        recordId,
-        actorId: userId,
-        action: 'record.rejected',
-        reason,
+      await request.db.transaction(async (tx) => {
+        await tx
+          .update(records)
+          .set({
+            status: 'rejected',
+            rejectedAt,
+            rejectionReason: reason,
+            rejectedByUserId: userId,
+          })
+          .where(eq(records.id, recordId));
+
+        await tx.insert(auditLogs).values({
+          id: auditLogId,
+          orgId,
+          recordId,
+          actorId: userId,
+          action: 'record.rejected',
+          reason,
+        });
       });
 
       const updatedRecordRows = await request.db.select().from(records).where(eq(records.id, recordId));
@@ -846,18 +869,20 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         }
       }
 
-      await request.db
-        .update(records)
-        .set({ status: 'shredded', ciphertextRef: 'shredded://deleted' })
-        .where(eq(records.id, recordId));
+      await request.db.transaction(async (tx) => {
+        await tx
+          .update(records)
+          .set({ status: 'shredded', ciphertextRef: 'shredded://deleted' })
+          .where(eq(records.id, recordId));
 
-      await request.db.insert(auditLogs).values({
-        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-        orgId,
-        recordId,
-        actorId: userId,
-        action: 'record.shredded',
-        reason: body.reason || 'Crypto-shredded per data retention / privacy policy',
+        await tx.insert(auditLogs).values({
+          id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+          orgId,
+          recordId,
+          actorId: userId,
+          action: 'record.shredded',
+          reason: body.reason || 'Crypto-shredded per data retention / privacy policy',
+        });
       });
 
       const updatedRows = await request.db.select().from(records).where(eq(records.id, recordId));
@@ -922,13 +947,6 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
       const rawPayload = body.csv || JSON.stringify(parsedLines);
       const fileRef = await storage.put(`imports/${orgId}/${importId}.dat`, rawPayload);
 
-      await request.db.insert(imports).values({
-        id: importId,
-        orgId,
-        source,
-        fileRef,
-      });
-
       // Load organization records & try to extract amount/currency from readable payloads for matching
       const orgRecords = await request.db
         .select()
@@ -971,8 +989,8 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         });
       }
 
-      const createdLines = [];
-      const createdFlags = [];
+      const createdLines: Array<typeof sourceLines.$inferInsert> = [];
+      const createdFlags: Array<typeof flags.$inferInsert> = [];
 
       for (const item of parsedLines) {
         const lineId = 'sl_' + crypto.randomUUID().replace(/-/g, '');
@@ -1052,14 +1070,27 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
           description: item.description,
           matchedRecordId,
         };
-        await request.db.insert(sourceLines).values(lineRow);
         createdLines.push(lineRow);
 
         if (pendingFlag) {
-          await request.db.insert(flags).values(pendingFlag);
           createdFlags.push(pendingFlag);
         }
       }
+
+      await request.db.transaction(async (tx) => {
+        await tx.insert(imports).values({
+          id: importId,
+          orgId,
+          source,
+          fileRef,
+        });
+        if (createdLines.length > 0) {
+          await tx.insert(sourceLines).values(createdLines);
+        }
+        if (createdFlags.length > 0) {
+          await tx.insert(flags).values(createdFlags);
+        }
+      });
 
       return reply.status(201).send({
         import: {

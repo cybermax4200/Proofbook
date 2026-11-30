@@ -1,7 +1,7 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import crypto from 'node:crypto';
 import { eq, and } from 'drizzle-orm';
-import { orgs, memberships, users, orgSigners } from '../db/schema.js';
+import { orgs, memberships, users, orgSigners, auditLogs } from '../db/schema.js';
 import { requireOrgRole } from '../auth/middleware.js';
 import { decodePublicKey, encodeStellarPublicKey } from '@proofbook/crypto';
 
@@ -151,6 +151,14 @@ export async function orgRoutes(app: FastifyInstance) {
         });
       }
 
+      await request.db.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+        orgId: id,
+        actorId: request.user.id,
+        action: existing.length > 0 ? 'member.role_updated' : 'member.added',
+        reason: `${existing.length > 0 ? 'Updated' : 'Added'} member ${targetUser.email} with role "${body.role}"`,
+      });
+
       return reply.status(200).send({
         success: true,
         member: {
@@ -193,6 +201,14 @@ export async function orgRoutes(app: FastifyInstance) {
         .update(memberships)
         .set({ role: body.role })
         .where(and(eq(memberships.orgId, id), eq(memberships.userId, uid)));
+
+      await request.db.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+        orgId: id,
+        actorId: request.user.id,
+        action: 'member.role_updated',
+        reason: `Updated member ${uid} role to "${body.role}"`,
+      });
 
       return {
         success: true,
@@ -248,6 +264,14 @@ export async function orgRoutes(app: FastifyInstance) {
         .update(orgs)
         .set({ stellarAddress })
         .where(eq(orgs.id, id));
+
+      await request.db.insert(auditLogs).values({
+        id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+        orgId: id,
+        actorId: request.user.id,
+        action: 'signer.registered',
+        reason: `Registered Stellar signer ${stellarAddress}`,
+      });
 
       return reply.status(201).send({
         signer: {

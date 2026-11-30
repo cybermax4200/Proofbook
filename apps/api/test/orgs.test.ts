@@ -360,5 +360,39 @@ describe('Organization & Membership Routes', () => {
     assert.equal(reportBody.requests.length, 1);
     assert.equal(reportBody.findings.length, 1);
     assert.ok(reportBody.digest.startsWith('sha256:'));
+
+    // Verify checkpoint chain via authenticated and public endpoints
+    const authChainRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/orgs/${orgId}/checkpoints/verify`,
+      headers: { authorization: `Bearer ${makerToken}` },
+    });
+    assert.equal(authChainRes.statusCode, 200);
+    const authChainBody = JSON.parse(authChainRes.body);
+    assert.equal(authChainBody.valid, true);
+    assert.equal(authChainBody.report.totalCheckpoints, 1);
+    assert.equal(authChainBody.report.genesisAnchored, true);
+
+    const pubChainRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/verify/GDGZW7GAZNBP4NGIPRUTHTIE6JRUEAWNOEXKMSXK6XYWQPRAQP2HHMRQ/chain',
+    });
+    assert.equal(pubChainRes.statusCode, 200);
+    assert.equal(JSON.parse(pubChainRes.body).valid, true);
+
+    const missingChainRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/verify/GUNKNOWNORGADDRESS/chain',
+    });
+    assert.equal(missingChainRes.statusCode, 404);
+
+    // Verify governance audit logs were recorded for member addition
+    const auditLogsRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/orgs/${orgId}/audit-logs?action=member.added`,
+      headers: { authorization: `Bearer ${makerToken}` },
+    });
+    assert.equal(auditLogsRes.statusCode, 200);
+    assert.equal(JSON.parse(auditLogsRes.body).auditLogs.length, 1);
   });
 });

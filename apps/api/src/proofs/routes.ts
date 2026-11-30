@@ -14,7 +14,12 @@ import {
   auditLogs,
 } from '../db/schema.js';
 import { buildMerkleTree } from '@proofbook/crypto';
-import { verifyBundleOffline, ProofBundle } from '@proofbook/verifier';
+import {
+  verifyBundleOffline,
+  verifyCheckpointChain,
+  ProofBundle,
+  CheckpointChainEntry,
+} from '@proofbook/verifier';
 
 export interface ProofRoutesOptions {
   storage: StorageProvider;
@@ -128,6 +133,35 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
       return {
         checkpoints: enriched,
         count: enriched.length,
+      };
+    }
+  );
+
+  // Verify checkpoint chain continuity & monotonicity for an organization
+  app.get(
+    '/orgs/:id/checkpoints/verify',
+    { preHandler: [requireOrgRole([])] },
+    async (request: FastifyRequest) => {
+      const { id: orgId } = request.params as { id: string };
+      const cpRows = await request.db
+        .select()
+        .from(checkpoints)
+        .where(eq(checkpoints.orgId, orgId))
+        .orderBy(asc(checkpoints.onchainId));
+
+      const entries: CheckpointChainEntry[] = cpRows.map((cp, idx) => ({
+        id: cp.onchainId ?? idx + 1,
+        root: cp.root,
+        prevRoot: cp.prevRoot,
+        recordCount: cp.recordCount,
+        periodStart: cp.periodStart,
+        periodEnd: cp.periodEnd,
+      }));
+
+      const report = verifyCheckpointChain(entries);
+      return {
+        valid: report.valid,
+        report,
       };
     }
   );
@@ -255,6 +289,53 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
     }
   );
 
+  // Public Checkpoint Chain Verification Endpoint: GET /verify/:orgAddress/chain
+  app.get(
+    '/verify/:orgAddress/chain',
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { orgAddress } = request.params as { orgAddress: string };
+
+      const orgRows = await request.db
+        .select()
+        .from(orgs)
+        .where(or(eq(orgs.stellarAddress, orgAddress), eq(orgs.id, orgAddress)));
+
+      if (orgRows.length === 0) {
+        return reply.status(404).send({
+          error: 'Not Found',
+          message: `Organization "${orgAddress}" not found`,
+        });
+      }
+
+      const org = orgRows[0];
+      const cpRows = await request.db
+        .select()
+        .from(checkpoints)
+        .where(eq(checkpoints.orgId, org.id))
+        .orderBy(asc(checkpoints.onchainId));
+
+      const entries: CheckpointChainEntry[] = cpRows.map((cp, idx) => ({
+        id: cp.onchainId ?? idx + 1,
+        root: cp.root,
+        prevRoot: cp.prevRoot,
+        recordCount: cp.recordCount,
+        periodStart: cp.periodStart,
+        periodEnd: cp.periodEnd,
+      }));
+
+      const report = verifyCheckpointChain(entries);
+      return {
+        valid: report.valid,
+        org: {
+          id: org.id,
+          name: org.name,
+          stellarAddress: org.stellarAddress,
+        },
+        report,
+      };
+    }
+  );
+
   // Public Verification Endpoint: GET /verify/:orgAddress/:checkpointId
   app.get(
     '/verify/:orgAddress/:checkpointId',
@@ -277,15 +358,15 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
       }
 
       const org = orgRows[0];
-      const numericId = Number(checkpointId);
+      const isNumericId = /^\d+$/.test(checkpointId);
       const cpRows = await request.db
         .select()
         .from(checkpoints)
         .where(
           and(
             eq(checkpoints.orgId, org.id),
-            !Number.isNaN(numericId)
-              ? eq(checkpoints.onchainId, numericId)
+            isNumericId
+              ? eq(checkpoints.onchainId, Number(checkpointId))
               : eq(checkpoints.id, checkpointId)
           )
         );
@@ -344,10 +425,11 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
     let anchoredCheckpoint = null;
 
     if (bundle.expected_root) {
+      const normalizedRoot = bundle.expected_root.replace(/^0x/i, '').toLowerCase();
       const cpRows = await request.db
         .select()
         .from(checkpoints)
-        .where(eq(checkpoints.root, bundle.expected_root.toLowerCase()));
+        .where(eq(checkpoints.root, normalizedRoot));
       if (cpRows.length > 0) {
         anchoredCheckpoint = cpRows[0];
       }

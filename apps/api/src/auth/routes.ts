@@ -34,40 +34,44 @@ export async function authRoutes(app: FastifyInstance) {
       return reply.status(409).send({ error: 'Conflict', message: 'User with this email already exists' });
     }
 
-    const userId = 'usr_' + crypto.randomUUID().replace(/-/g, '');
-    const passwordHash = await hashPassword(body.password);
-
-    await request.db.insert(users).values({
-      id: userId,
-      email,
-      passwordHash,
-    });
-
-    let createdKey = null;
+    // Validate public key before inserting user so failed key validation leaves no orphan user
     if (body.publicKey) {
       try {
-        // Validate public key format using @proofbook/crypto
         decodePublicKey(body.publicKey);
       } catch (err: any) {
         return reply.status(400).send({ error: 'Bad Request', message: `Invalid public key: ${err.message}` });
       }
+    }
 
-      const keyId = 'key_' + crypto.randomUUID().replace(/-/g, '');
-      const kind = body.kind || 'ed25519';
+    const userId = 'usr_' + crypto.randomUUID().replace(/-/g, '');
+    const passwordHash = await hashPassword(body.password);
 
-      await request.db.insert(userKeys).values({
-        id: keyId,
-        userId,
-        publicKey: body.publicKey,
-        kind,
+    let createdKey = null;
+    await request.db.transaction(async (tx) => {
+      await tx.insert(users).values({
+        id: userId,
+        email,
+        passwordHash,
       });
 
-      createdKey = {
-        id: keyId,
-        publicKey: body.publicKey,
-        kind,
-      };
-    }
+      if (body.publicKey) {
+        const keyId = 'key_' + crypto.randomUUID().replace(/-/g, '');
+        const kind = body.kind || 'ed25519';
+
+        await tx.insert(userKeys).values({
+          id: keyId,
+          userId,
+          publicKey: body.publicKey,
+          kind,
+        });
+
+        createdKey = {
+          id: keyId,
+          publicKey: body.publicKey,
+          kind,
+        };
+      }
+    });
 
     const token = app.jwt.sign({ id: userId, sub: userId, email });
 
@@ -113,11 +117,11 @@ export async function authRoutes(app: FastifyInstance) {
   });
 
   // Get current user profile and keys
-  app.get('/me', { preHandler: [app.authenticate] }, async (request: FastifyRequest) => {
+  app.get('/me', { preHandler: [app.authenticate] }, async (request: FastifyRequest, reply: FastifyReply) => {
     const userId = request.user.id;
     const userRows = await request.db.select().from(users).where(eq(users.id, userId));
     if (userRows.length === 0) {
-      throw new Error('User not found');
+      return reply.status(404).send({ error: 'Not Found', message: 'User not found' });
     }
 
     const user = userRows[0];

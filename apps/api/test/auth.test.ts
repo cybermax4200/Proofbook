@@ -179,4 +179,31 @@ describe('Authentication & Key Management Routes', () => {
     });
     assert.equal(secondRevoke.statusCode, 400);
   });
+
+  test('rejects invalid publicKey during registration without leaving an orphan user', async () => {
+    const email = 'atomic-reg@example.com';
+    const badRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email,
+        password: 'password123',
+        publicKey: 'not-a-valid-ed25519-key',
+      },
+    });
+    assert.equal(badRes.statusCode, 400);
+
+    // Retry with valid keypair for the same email should succeed (no orphan user)
+    const keypair = generateEd25519Keypair();
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email,
+        password: 'password123',
+        publicKey: keypair.publicKeyHex,
+      },
+    });
+    assert.equal(okRes.statusCode, 201);
+  });
 });
