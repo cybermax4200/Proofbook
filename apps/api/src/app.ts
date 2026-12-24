@@ -29,6 +29,7 @@ export interface AppOptions {
   config?: AppConfig;
   storage?: StorageProvider;
   sorobanAuditorClient?: SorobanAuditorClient;
+  authRateLimitMax?: number;
 }
 
 export async function buildFastifyApp(options: AppOptions): Promise<FastifyInstance> {
@@ -55,9 +56,43 @@ export async function buildFastifyApp(options: AppOptions): Promise<FastifyInsta
   });
 
   // CORS
+  const corsOrigin =
+    config.corsOrigins && config.corsOrigins.length > 0
+      ? config.corsOrigins
+      : process.env.NODE_ENV === 'production'
+        ? false
+        : true;
   await app.register(cors, {
-    origin: true,
+    origin: corsOrigin,
     credentials: true,
+  });
+
+  // In-memory rate limiting for authentication endpoints
+  const authRateLimitMax = options.authRateLimitMax ?? 30;
+  const authWindowMs = 60_000;
+  const authHits = new Map<string, { count: number; resetAt: number }>();
+
+  app.addHook('onRequest', async (request, reply) => {
+    const pathOnly = request.url.split('?')[0];
+    if (pathOnly !== '/api/v1/auth/login' && pathOnly !== '/api/v1/auth/register') {
+      return;
+    }
+    const now = Date.now();
+    const key = request.ip || 'unknown';
+    const entry = authHits.get(key);
+    if (!entry || now >= entry.resetAt) {
+      authHits.set(key, { count: 1, resetAt: now + authWindowMs });
+      return;
+    }
+    entry.count += 1;
+    if (entry.count > authRateLimitMax) {
+      const retryAfter = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+      reply.header('Retry-After', String(retryAfter));
+      return reply.status(429).send({
+        error: 'Too Many Requests',
+        message: 'Too many authentication attempts. Please try again later.',
+      });
+    }
   });
 
   // JWT

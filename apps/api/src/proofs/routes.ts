@@ -171,6 +171,14 @@ export async function proofRoutes(app: FastifyInstance, options: ProofRoutesOpti
     '/orgs/:id/checkpoints/run',
     { preHandler: [requireOrgRole(['admin'])] },
     async (request: FastifyRequest, reply: FastifyReply) => {
+      if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SYNTHETIC_CHECKPOINTS !== 'true') {
+        return reply.status(501).send({
+          error: 'Not Implemented',
+          message:
+            'Manual synthetic checkpoint creation is disabled in production; use the worker service to anchor checkpoints on Stellar.',
+        });
+      }
+
       const { id: orgId } = request.params as { id: string };
       const userId = request.user.id;
 

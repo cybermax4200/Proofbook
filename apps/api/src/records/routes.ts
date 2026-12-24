@@ -282,61 +282,76 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         ciphertextRef: string;
       }> = [];
 
+      const MAX_SEQ_RETRIES = 3;
       try {
-        await request.db.transaction(async (tx) => {
-          const lastRecord = await tx
-            .select({ seqNo: records.seqNo })
-            .from(records)
-            .where(eq(records.orgId, orgId))
-            .orderBy(desc(records.seqNo))
-            .limit(1);
+        for (let attempt = 0; attempt < MAX_SEQ_RETRIES; attempt++) {
+          try {
+            savedEvidence.length = 0;
+            await request.db.transaction(async (tx) => {
+              const lastRecord = await tx
+                .select({ seqNo: records.seqNo })
+                .from(records)
+                .where(eq(records.orgId, orgId))
+                .orderBy(desc(records.seqNo))
+                .limit(1);
 
-          seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
+              seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
 
-          await tx.insert(records).values({
-            id: recordId,
-            orgId,
-            type,
-            authorKeyId: authorKey.id,
-            status: initialStatus,
-            leafHash: computedLeafHex,
-            fieldRoot: normalizedFieldRoot,
-            ciphertextRef,
-            seqNo,
-            createdAt,
-          });
+              await tx.insert(records).values({
+                id: recordId,
+                orgId,
+                type,
+                authorKeyId: authorKey.id,
+                status: initialStatus,
+                leafHash: computedLeafHex,
+                fieldRoot: normalizedFieldRoot,
+                ciphertextRef,
+                seqNo,
+                createdAt,
+              });
 
-          await tx.insert(recordSignatures).values({
-            id: sigId,
-            recordId,
-            keyId: authorKey.id,
-            kind: 'author',
-            signature: rawSig,
-          });
+              await tx.insert(recordSignatures).values({
+                id: sigId,
+                recordId,
+                keyId: authorKey.id,
+                kind: 'author',
+                signature: rawSig,
+              });
 
-          for (const ev of preparedEvidenceWithRefs) {
-            await tx.insert(evidence).values({
-              id: ev.id,
-              recordId,
-              sha256: ev.sha256,
-              ciphertextRef: ev.ciphertextRef,
+              for (const ev of preparedEvidenceWithRefs) {
+                await tx.insert(evidence).values({
+                  id: ev.id,
+                  recordId,
+                  sha256: ev.sha256,
+                  ciphertextRef: ev.ciphertextRef,
+                });
+                savedEvidence.push({
+                  id: ev.id,
+                  recordId,
+                  sha256: ev.sha256,
+                  ciphertextRef: ev.ciphertextRef,
+                });
+              }
+
+              await tx.insert(auditLogs).values({
+                id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+                orgId,
+                recordId,
+                actorId: userId,
+                action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
+              });
             });
-            savedEvidence.push({
-              id: ev.id,
-              recordId,
-              sha256: ev.sha256,
-              ciphertextRef: ev.ciphertextRef,
-            });
+            break;
+          } catch (txErr: any) {
+            const isSeqConflict =
+              txErr?.code === '23505' &&
+              (txErr?.constraint === 'idx_records_org_seq' ||
+                String(txErr?.message || '').includes('idx_records_org_seq'));
+            if (!isSeqConflict || attempt === MAX_SEQ_RETRIES - 1) {
+              throw txErr;
+            }
           }
-
-          await tx.insert(auditLogs).values({
-            id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-            orgId,
-            recordId,
-            actorId: userId,
-            action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
-          });
-        });
+        }
       } catch (err) {
         // Clean up uploaded blobs so failed DB writes do not leave orphaned objects
         await storage.delete(ciphertextRef).catch(() => {});

@@ -11,6 +11,7 @@ export interface AppConfig {
   host: string;
   databaseUrl?: string;
   jwtSecret: string;
+  corsOrigins?: string[];
   storageProvider?: 'memory' | 'fs' | 'encrypted-fs' | 's3';
   storageDir?: string;
   storageEncryptionKey?: string;
@@ -40,11 +41,18 @@ export function loadConfig(): AppConfig {
     throw new Error('JWT_SECRET or SESSION_SECRET must be configured in production');
   }
 
+  const corsOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',')
+        .map((o) => o.trim())
+        .filter(Boolean)
+    : undefined;
+
   return {
     port: parseInt(process.env.PORT || process.env.API_PORT || '3001', 10),
     host: process.env.HOST || '0.0.0.0',
     databaseUrl: process.env.DATABASE_URL,
     jwtSecret: jwtSecret || 'proofbook-dev-secret-key-change-in-production-2026',
+    corsOrigins,
     storageProvider: process.env.STORAGE_PROVIDER as AppConfig['storageProvider'],
     storageDir: process.env.STORAGE_DIR,
     storageEncryptionKey: process.env.STORAGE_ENCRYPTION_KEY,
