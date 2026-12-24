@@ -264,3 +264,33 @@ fn test_is_org_registered_and_extend_auditor_ttl() {
     let res_revoked = client.try_extend_auditor_ttl(&org, &auditor);
     assert_eq!(res_revoked, Err(Ok(Error::AuditorNotAuthorized)));
 }
+
+#[test]
+fn test_revoked_auditor_cannot_witness_new_checkpoint() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    let auditor = Address::generate(&env);
+    let root1 = BytesN::from_array(&env, &[11u8; 32]);
+    let root2 = BytesN::from_array(&env, &[22u8; 32]);
+
+    client.register_org(&org);
+    client.authorize_auditor(&org, &auditor);
+
+    let cp1 = client.anchor_checkpoint(&org, &root1, &2, &100, &200);
+    client.witness_checkpoint(&org, &cp1, &auditor, &root1);
+    assert!(client.is_witnessed_by(&org, &cp1, &auditor));
+
+    client.revoke_auditor(&org, &auditor);
+    assert!(!client.is_authorized_auditor(&org, &auditor));
+
+    let cp2 = client.anchor_checkpoint(&org, &root2, &4, &200, &300);
+    let res = client.try_witness_checkpoint(&org, &cp2, &auditor, &root2);
+    assert_eq!(res, Err(Ok(Error::AuditorNotAuthorized)));
+    // Historical witness on cp1 remains intact
+    assert!(client.is_witnessed_by(&org, &cp1, &auditor));
+}

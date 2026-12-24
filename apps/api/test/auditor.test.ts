@@ -718,4 +718,70 @@ describe('Auditor Workspace & Proof Bundler', () => {
     });
     assert.equal(listRecRes.statusCode, 403);
   });
+
+  test('Engagement scope and witness authorization enforce strict boundaries', async () => {
+    const orgInfo = await setupTestOrganization();
+    const data = await ingestAndAnchorRecords(orgInfo);
+    const { orgId, admin, auditor } = orgInfo;
+
+    const engRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/orgs/${orgId}/engagements`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: {
+        auditorEmail: auditor.user.email,
+        auditorAddress: auditor.stellarKeypair.publicKey(),
+        title: 'Scoped Audit',
+        scope: {
+          recordTypes: ['payment'],
+          status: 'approved',
+        },
+      },
+    });
+    assert.equal(engRes.statusCode, 201);
+    const eid = JSON.parse(engRes.body).engagement.id;
+
+    // 1. Out-of-scope status query is rejected
+    const badStatusRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/engagements/${eid}/records?status=pending`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+    });
+    assert.equal(badStatusRes.statusCode, 403);
+
+    // 2. Out-of-scope record type query is rejected
+    const badTypeRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/engagements/${eid}/records?type=payroll`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+    });
+    assert.equal(badTypeRes.statusCode, 403);
+
+    // 3. Org admin cannot witness on behalf of assigned auditor
+    const adminWitnessRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/engagements/${eid}/witness`,
+      headers: { authorization: `Bearer ${admin.token}` },
+      payload: {
+        checkpointId: data.onchainId,
+        rootSeen: data.merkleRoot,
+        auditorSecret: auditor.stellarKeypair.secret(),
+      },
+    });
+    assert.equal(adminWitnessRes.statusCode, 403);
+
+    // 4. Mismatched auditorAddress is rejected
+    const otherKp = StellarSdk.Keypair.random();
+    const mismatchAddrRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/engagements/${eid}/witness`,
+      headers: { authorization: `Bearer ${auditor.token}` },
+      payload: {
+        checkpointId: data.onchainId,
+        rootSeen: data.merkleRoot,
+        auditorSecret: otherKp.secret(),
+      },
+    });
+    assert.equal(mismatchAddrRes.statusCode, 403);
+  });
 });

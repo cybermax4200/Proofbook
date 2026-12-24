@@ -30,6 +30,13 @@ export async function buildWorkerServer(options: BuildServerOptions): Promise<Fa
   function verifyWorkerAuth(request: FastifyRequest, reply: FastifyReply): boolean {
     const requiredKey = worker.config.workerApiKey;
     if (!requiredKey) {
+      if (process.env.NODE_ENV === 'production') {
+        reply.status(500).send({
+          error: 'Internal Server Error',
+          message: 'WORKER_API_KEY must be configured in production',
+        });
+        return false;
+      }
       return true;
     }
     const authHeader = request.headers.authorization;

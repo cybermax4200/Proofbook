@@ -99,7 +99,8 @@ impl Proofbook {
                 if period_start < prev.period_end {
                     return Err(Error::PeriodRegression);
                 }
-                (last_id + 1, prev.root)
+                let next_id = last_id.checked_add(1).ok_or(Error::CheckpointNotFound)?;
+                (next_id, prev.root)
             }
             None => (1, BytesN::from_array(&env, &[0u8; 32])),
         };

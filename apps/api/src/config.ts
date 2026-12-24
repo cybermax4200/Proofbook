@@ -35,14 +35,16 @@ export function loadConfig(): AppConfig {
         }
       : undefined;
 
+  const jwtSecret = process.env.JWT_SECRET || process.env.SESSION_SECRET;
+  if (!jwtSecret && process.env.NODE_ENV === 'production') {
+    throw new Error('JWT_SECRET or SESSION_SECRET must be configured in production');
+  }
+
   return {
     port: parseInt(process.env.PORT || process.env.API_PORT || '3001', 10),
     host: process.env.HOST || '0.0.0.0',
     databaseUrl: process.env.DATABASE_URL,
-    jwtSecret:
-      process.env.JWT_SECRET ||
-      process.env.SESSION_SECRET ||
-      'proofbook-dev-secret-key-change-in-production-2026',
+    jwtSecret: jwtSecret || 'proofbook-dev-secret-key-change-in-production-2026',
     storageProvider: process.env.STORAGE_PROVIDER as AppConfig['storageProvider'],
     storageDir: process.env.STORAGE_DIR,
     storageEncryptionKey: process.env.STORAGE_ENCRYPTION_KEY,

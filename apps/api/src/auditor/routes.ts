@@ -30,6 +30,16 @@ export interface EngagementScope {
   status?: string | string[];
 }
 
+function parseEngagementScope(raw: string | null | undefined): EngagementScope {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutesOptions) {
   const sorobanClient = options.sorobanAuditorClient;
 
@@ -260,7 +270,7 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
       });
     }
 
-    const scope: EngagementScope = JSON.parse(eng.scope);
+    const scope = parseEngagementScope(eng.scope);
     const query = request.query as { limit?: string; offset?: string; type?: string; status?: string };
     const parsedLimit = Number.parseInt(query.limit || '50', 10);
     const limit = Number.isNaN(parsedLimit) || parsedLimit < 1 ? 50 : Math.min(parsedLimit, 100);
@@ -272,6 +282,12 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
 
     // Scoped Record Types
     if (scope.recordTypes && scope.recordTypes.length > 0) {
+      if (query.type && !scope.recordTypes.includes(query.type)) {
+        return reply.status(403).send({
+          error: 'Forbidden',
+          message: `Record type "${query.type}" is outside the engagement scope`,
+        });
+      }
       conditions.push(inArray(records.type, scope.recordTypes));
     }
     if (query.type) {
@@ -279,16 +295,26 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
     }
 
     // Scoped Status (default 'approved' if not specified in scope)
-    if (scope.status) {
-      if (Array.isArray(scope.status)) {
-        conditions.push(inArray(records.status, scope.status));
-      } else {
-        conditions.push(eq(records.status, scope.status));
+    const allowedStatuses = scope.status
+      ? Array.isArray(scope.status)
+        ? scope.status
+        : [scope.status]
+      : ['approved'];
+
+    if (query.status) {
+      if (!allowedStatuses.includes(query.status)) {
+        return reply.status(403).send({
+          error: 'Forbidden',
+          message: `Status "${query.status}" is outside the engagement scope`,
+        });
       }
-    } else if (query.status) {
       conditions.push(eq(records.status, query.status));
     } else {
-      conditions.push(eq(records.status, 'approved'));
+      conditions.push(
+        allowedStatuses.length === 1
+          ? eq(records.status, allowedStatuses[0])
+          : inArray(records.status, allowedStatuses)
+      );
     }
 
     // Scoped Dates
@@ -396,6 +422,12 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
     }
 
     const eng = check.engagement;
+    if (eng.auditorId !== request.user.id) {
+      return reply.status(403).send({
+        error: 'Forbidden',
+        message: 'Only the assigned auditor can witness checkpoints for this engagement',
+      });
+    }
     if (eng.status !== 'active') {
       return reply.status(403).send({
         error: 'Forbidden',
@@ -479,6 +511,13 @@ export async function auditorRoutes(app: FastifyInstance, options: AuditorRoutes
       return reply.status(400).send({
         error: 'Bad Request',
         message: 'Auditor Stellar address is required to witness checkpoint on-chain',
+      });
+    }
+
+    if (eng.auditorAddress && auditorAddress !== eng.auditorAddress) {
+      return reply.status(403).send({
+        error: 'Forbidden',
+        message: 'Provided auditor address does not match the engagement auditor address',
       });
     }
 

@@ -350,6 +350,9 @@ export function createStorageProvider(config?: string | StorageFactoryConfig): S
     return new S3StorageProvider(config.s3);
   }
   if (config.storageProvider === 'encrypted-fs' || (config.storageDir && config.storageEncryptionKey)) {
+    if (process.env.NODE_ENV === 'production' && !config.storageEncryptionKey) {
+      throw new Error('STORAGE_ENCRYPTION_KEY must be configured in production for encrypted-fs');
+    }
     const dir = config.storageDir || '.proofbook-storage';
     return new EncryptedFileStorageProvider(dir, config.storageEncryptionKey);
   }

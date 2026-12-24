@@ -282,60 +282,69 @@ export async function recordRoutes(app: FastifyInstance, options: RecordRoutesOp
         ciphertextRef: string;
       }> = [];
 
-      await request.db.transaction(async (tx) => {
-        const lastRecord = await tx
-          .select({ seqNo: records.seqNo })
-          .from(records)
-          .where(eq(records.orgId, orgId))
-          .orderBy(desc(records.seqNo))
-          .limit(1);
+      try {
+        await request.db.transaction(async (tx) => {
+          const lastRecord = await tx
+            .select({ seqNo: records.seqNo })
+            .from(records)
+            .where(eq(records.orgId, orgId))
+            .orderBy(desc(records.seqNo))
+            .limit(1);
 
-        seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
+          seqNo = lastRecord.length > 0 ? lastRecord[0].seqNo + 1 : 1;
 
-        await tx.insert(records).values({
-          id: recordId,
-          orgId,
-          type,
-          authorKeyId: authorKey.id,
-          status: initialStatus,
-          leafHash: computedLeafHex,
-          fieldRoot: normalizedFieldRoot,
-          ciphertextRef,
-          seqNo,
-          createdAt,
+          await tx.insert(records).values({
+            id: recordId,
+            orgId,
+            type,
+            authorKeyId: authorKey.id,
+            status: initialStatus,
+            leafHash: computedLeafHex,
+            fieldRoot: normalizedFieldRoot,
+            ciphertextRef,
+            seqNo,
+            createdAt,
+          });
+
+          await tx.insert(recordSignatures).values({
+            id: sigId,
+            recordId,
+            keyId: authorKey.id,
+            kind: 'author',
+            signature: rawSig,
+          });
+
+          for (const ev of preparedEvidenceWithRefs) {
+            await tx.insert(evidence).values({
+              id: ev.id,
+              recordId,
+              sha256: ev.sha256,
+              ciphertextRef: ev.ciphertextRef,
+            });
+            savedEvidence.push({
+              id: ev.id,
+              recordId,
+              sha256: ev.sha256,
+              ciphertextRef: ev.ciphertextRef,
+            });
+          }
+
+          await tx.insert(auditLogs).values({
+            id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
+            orgId,
+            recordId,
+            actorId: userId,
+            action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
+          });
         });
-
-        await tx.insert(recordSignatures).values({
-          id: sigId,
-          recordId,
-          keyId: authorKey.id,
-          kind: 'author',
-          signature: rawSig,
-        });
-
+      } catch (err) {
+        // Clean up uploaded blobs so failed DB writes do not leave orphaned objects
+        await storage.delete(ciphertextRef).catch(() => {});
         for (const ev of preparedEvidenceWithRefs) {
-          await tx.insert(evidence).values({
-            id: ev.id,
-            recordId,
-            sha256: ev.sha256,
-            ciphertextRef: ev.ciphertextRef,
-          });
-          savedEvidence.push({
-            id: ev.id,
-            recordId,
-            sha256: ev.sha256,
-            ciphertextRef: ev.ciphertextRef,
-          });
+          await storage.delete(ev.ciphertextRef).catch(() => {});
         }
-
-        await tx.insert(auditLogs).values({
-          id: 'aud_' + crypto.randomUUID().replace(/-/g, ''),
-          orgId,
-          recordId,
-          actorId: userId,
-          action: initialStatus === 'pending' ? 'record.submitted' : 'record.drafted',
-        });
-      });
+        throw err;
+      }
 
       return reply.status(201).send({
         record: {
