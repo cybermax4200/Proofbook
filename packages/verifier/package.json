@@ -1,7 +1,25 @@
 {
   "name": "@proofbook/verifier",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cybermax4200/Proofbook.git",
+    "directory": "packages/verifier"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "verifier",
+    "merkle-proof",
+    "selective-disclosure",
+    "audit-trail",
+    "proofbook"
+  ],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "description": "Stateless verification engine for Proofbook PB1 proof bundles and Stellar on-chain anchors",
   "type": "module",
   "main": "./dist/index.js",

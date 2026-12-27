@@ -1,7 +1,25 @@
 {
   "name": "@proofbook/crypto",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cybermax4200/Proofbook.git",
+    "directory": "packages/crypto"
+  },
+  "keywords": [
+    "stellar",
+    "soroban",
+    "merkle-tree",
+    "ed25519",
+    "selective-disclosure",
+    "audit-trail",
+    "proofbook"
+  ],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "description": "Cryptographic engine for Proofbook Format PB1: Canonical serialization, salted commitments, Merkle proofs, and Ed25519 signatures",
   "type": "module",
   "main": "./dist/index.js",

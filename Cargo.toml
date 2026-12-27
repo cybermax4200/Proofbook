@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "contracts/proofbook",
+    "contracts/grant-vault",
 ]
 resolver = "2"
 

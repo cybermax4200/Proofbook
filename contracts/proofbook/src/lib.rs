@@ -1,7 +1,10 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN,
+    Env, Vec,
 };
+
+const DOMAIN_INTERNAL_NODE: u8 = 0x01;
 
 const TTL_THRESHOLD: u32 = 518_400; // ~30 days at ~5s ledgers
 const TTL_EXTEND_TO: u32 = 3_110_400; // ~180 days; clamp to network max
@@ -20,6 +23,15 @@ pub enum Error {
     AlreadyWitnessed = 8,
     InvalidRoot = 9,
     WitnessNotFound = 10,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProofStep {
+    /// True if `hash` is on the left: `SHA256(0x01 || hash || current)`.
+    /// False if `hash` is on the right: `SHA256(0x01 || current || hash)`.
+    pub is_left: bool,
+    pub hash: BytesN<32>,
 }
 
 #[contracttype]
@@ -247,6 +259,63 @@ impl Proofbook {
             .persistent()
             .get(&DataKey::Latest(org))
             .unwrap_or(0)
+    }
+
+    /// Verifies PB1 Merkle inclusion proof on-chain against an anchored checkpoint root.
+    ///
+    /// Computes internal nodes using `SHA256(0x01 || left || right)` and compares the
+    /// resulting root against the stored checkpoint root.
+    pub fn verify_leaf_inclusion(
+        env: Env,
+        org: Address,
+        checkpoint_id: u32,
+        leaf: BytesN<32>,
+        proof: Vec<ProofStep>,
+    ) -> Result<bool, Error> {
+        let cp = Self::get_checkpoint(env.clone(), org, checkpoint_id)?;
+        let mut current = leaf;
+
+        for step in proof.iter() {
+            let mut payload = Bytes::new(&env);
+            payload.push_back(DOMAIN_INTERNAL_NODE);
+            if step.is_left {
+                payload.extend_from_array(&step.hash.to_array());
+                payload.extend_from_array(&current.to_array());
+            } else {
+                payload.extend_from_array(&current.to_array());
+                payload.extend_from_array(&step.hash.to_array());
+            }
+            current = env.crypto().sha256(&payload).into();
+        }
+
+        Ok(current == cp.root)
+    }
+
+    /// Counts how many distinct auditors from `auditors` have witnessed `checkpoint_id`.
+    /// Enables downstream Soroban contracts (treasuries, escrows, grant vaults) to
+    /// enforce K-of-N auditor quorum gates on-chain.
+    pub fn count_witnesses(
+        env: Env,
+        org: Address,
+        checkpoint_id: u32,
+        auditors: Vec<Address>,
+    ) -> u32 {
+        let mut count: u32 = 0;
+        let mut seen: Vec<Address> = Vec::new(&env);
+        for auditor in auditors.iter() {
+            if seen.contains(&auditor) {
+                continue;
+            }
+            seen.push_back(auditor.clone());
+            if env
+                .storage()
+                .persistent()
+                .has(&DataKey::Witness(org.clone(), checkpoint_id, auditor))
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn extend_auditor_ttl(env: Env, org: Address, auditor: Address) -> Result<(), Error> {

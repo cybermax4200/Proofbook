@@ -294,3 +294,104 @@ fn test_revoked_auditor_cannot_witness_new_checkpoint() {
     // Historical witness on cp1 remains intact
     assert!(client.is_witnessed_by(&org, &cp1, &auditor));
 }
+
+fn pb1_internal(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+    let mut payload = Bytes::new(env);
+    payload.push_back(0x01);
+    payload.extend_from_array(&left.to_array());
+    payload.extend_from_array(&right.to_array());
+    env.crypto().sha256(&payload).into()
+}
+
+#[test]
+fn test_verify_leaf_inclusion_single_and_multi_leaf() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    client.register_org(&org);
+
+    // 1. Single-leaf checkpoint: root == leaf, empty proof
+    let leaf_only = BytesN::from_array(&env, &[0xAAu8; 32]);
+    let cp1 = client.anchor_checkpoint(&org, &leaf_only, &1, &100, &200);
+    let empty_proof: Vec<ProofStep> = Vec::new(&env);
+    assert!(client.verify_leaf_inclusion(&org, &cp1, &leaf_only, &empty_proof));
+
+    let wrong_leaf = BytesN::from_array(&env, &[0xBBu8; 32]);
+    assert!(!client.verify_leaf_inclusion(&org, &cp1, &wrong_leaf, &empty_proof));
+
+    // 2. 3-leaf PB1 tree with odd-node promotion:
+    //    n01 = H(0x01 || l0 || l1)
+    //    root = H(0x01 || n01 || l2)
+    let l0 = BytesN::from_array(&env, &[1u8; 32]);
+    let l1 = BytesN::from_array(&env, &[2u8; 32]);
+    let l2 = BytesN::from_array(&env, &[3u8; 32]);
+    let n01 = pb1_internal(&env, &l0, &l1);
+    let root = pb1_internal(&env, &n01, &l2);
+
+    let cp2 = client.anchor_checkpoint(&org, &root, &4, &200, &300);
+
+    // Proof for l0: right sibling l1, right sibling l2
+    let mut proof_l0: Vec<ProofStep> = Vec::new(&env);
+    proof_l0.push_back(ProofStep {
+        is_left: false,
+        hash: l1.clone(),
+    });
+    proof_l0.push_back(ProofStep {
+        is_left: false,
+        hash: l2.clone(),
+    });
+    assert!(client.verify_leaf_inclusion(&org, &cp2, &l0, &proof_l0));
+    assert!(!client.verify_leaf_inclusion(&org, &cp2, &l1, &proof_l0));
+
+    // Proof for promoted l2: left sibling n01
+    let mut proof_l2: Vec<ProofStep> = Vec::new(&env);
+    proof_l2.push_back(ProofStep {
+        is_left: true,
+        hash: n01,
+    });
+    assert!(client.verify_leaf_inclusion(&org, &cp2, &l2, &proof_l2));
+
+    // Missing checkpoint returns CheckpointNotFound
+    let missing = client.try_verify_leaf_inclusion(&org, &99, &l0, &proof_l0);
+    assert_eq!(missing, Err(Ok(Error::CheckpointNotFound)));
+}
+
+#[test]
+fn test_count_witnesses_deduplicates_auditors() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+
+    let org = Address::generate(&env);
+    let auditor1 = Address::generate(&env);
+    let auditor2 = Address::generate(&env);
+    let auditor3 = Address::generate(&env);
+    let root = BytesN::from_array(&env, &[0x42u8; 32]);
+
+    client.register_org(&org);
+    client.authorize_auditor(&org, &auditor1);
+    client.authorize_auditor(&org, &auditor2);
+
+    let cp1 = client.anchor_checkpoint(&org, &root, &5, &100, &200);
+    client.witness_checkpoint(&org, &cp1, &auditor1, &root);
+
+    // Duplicate auditor1 must only count once
+    let mut list_dup: Vec<Address> = Vec::new(&env);
+    list_dup.push_back(auditor1.clone());
+    list_dup.push_back(auditor1.clone());
+    list_dup.push_back(auditor3.clone());
+    assert_eq!(client.count_witnesses(&org, &cp1, &list_dup), 1);
+
+    client.witness_checkpoint(&org, &cp1, &auditor2, &root);
+    let mut list_all: Vec<Address> = Vec::new(&env);
+    list_all.push_back(auditor1);
+    list_all.push_back(auditor2);
+    list_all.push_back(auditor3);
+    assert_eq!(client.count_witnesses(&org, &cp1, &list_all), 2);
+}

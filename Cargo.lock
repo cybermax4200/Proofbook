@@ -1059,6 +1059,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proofbook-grant-vault"
+version = "0.1.0"
+dependencies = [
+ "proofbook",
+ "soroban-sdk",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
