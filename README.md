@@ -292,19 +292,23 @@ Record bodies are encrypted with per-record data keys. Deleting the encrypted bo
 
 ---
 
-## 6. Soroban smart contract
+## 6. Soroban smart contracts
 
-The contract is intentionally small. It stores **checkpoints** and **witness records**, and nothing else.
+Proofbook ships two intentionally small, composable Soroban contracts:
 
-### 6.1 Interface
+- **`Proofbook`** ([`contracts/proofbook/src/lib.rs`](contracts/proofbook/src/lib.rs)) — stores checkpoint roots, chain linkage, auditor witness records, and optional ZK verifier addresses. Holds no private data.
+- **`GrantVault`** ([`contracts/grant-vault/src/lib.rs`](contracts/grant-vault/src/lib.rs)) — reference audit-gated milestone escrow that locks a Soroban token and releases tranches only when `Proofbook` confirms a K-of-N distinct auditor witness quorum and a valid on-chain PB1 Merkle inclusion proof.
+
+### 6.1 `Proofbook` interface
 
 ```rust
-// Organizations
+// Organizations & ZK verifier configuration
 fn register_org(env: Env, org: Address) -> Result<(), Error>;
 fn authorize_auditor(env: Env, org: Address, auditor: Address) -> Result<(), Error>;
 fn revoke_auditor(env: Env, org: Address, auditor: Address) -> Result<(), Error>;
+fn set_zk_verifier(env: Env, org: Address, verifier: Address) -> Result<(), Error>;
 
-// Checkpoints
+// Checkpoints & witnessing
 fn anchor_checkpoint(
     env: Env,
     org: Address,
@@ -312,7 +316,7 @@ fn anchor_checkpoint(
     record_count: u64,
     period_start: u64,
     period_end: u64,
-) -> Result<u32, Error>;                 // returns the new checkpoint id
+) -> Result<u32, Error>;
 
 fn witness_checkpoint(
     env: Env,
@@ -322,270 +326,46 @@ fn witness_checkpoint(
     root_seen: BytesN<32>,
 ) -> Result<(), Error>;
 
+// TTL maintenance
 fn extend_checkpoint_ttl(env: Env, org: Address, id: u32) -> Result<(), Error>;
+fn extend_auditor_ttl(env: Env, org: Address, auditor: Address) -> Result<(), Error>;
+fn extend_witness_ttl(env: Env, org: Address, id: u32, auditor: Address) -> Result<(), Error>;
 
-// Reads
+// On-chain verification & reads
+fn verify_leaf_inclusion(
+    env: Env,
+    org: Address,
+    checkpoint_id: u32,
+    leaf: BytesN<32>,
+    proof: Vec<ProofStep>,
+) -> Result<bool, Error>;
+fn verify_zk_statement(
+    env: Env,
+    org: Address,
+    checkpoint_id: u32,
+    proof: Bytes,
+    public_inputs: Vec<BytesN<32>>,
+) -> Result<bool, Error>;
+fn count_witnesses(env: Env, org: Address, checkpoint_id: u32, auditors: Vec<Address>) -> u32;
 fn get_checkpoint(env: Env, org: Address, id: u32) -> Result<Checkpoint, Error>;
 fn latest_checkpoint(env: Env, org: Address) -> Result<Checkpoint, Error>;
+fn checkpoint_count(env: Env, org: Address) -> u32;
+fn is_org_registered(env: Env, org: Address) -> bool;
+fn is_authorized_auditor(env: Env, org: Address, auditor: Address) -> bool;
 fn is_witnessed_by(env: Env, org: Address, id: u32, auditor: Address) -> bool;
 fn get_witness_ledger(env: Env, org: Address, id: u32, auditor: Address) -> Option<u32>;
-fn is_authorized_auditor(env: Env, org: Address, auditor: Address) -> bool;
+fn get_zk_verifier(env: Env, org: Address) -> Option<Address>;
 ```
 
-`org` is a Stellar address. It can be a standard multisig account or a contract account, so organization-level approval thresholds are handled by Stellar's own authorization model rather than reimplemented in the contract.
+`org` is a Stellar address. It can be a classic multisig account or a Soroban smart account (via Smart Account Kit / delegated auth), so organization-level approval thresholds are handled by Stellar's native authorization model rather than reimplemented in the contract.
 
-### 6.2 Contract implementation (`contracts/proofbook/src/lib.rs`)
+### 6.2 Source & integration docs
 
-```rust
-#![no_std]
-use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
-};
+Instead of duplicating full contract source here, see the canonical implementations directly:
 
-const TTL_THRESHOLD: u32 = 518_400;   // ~30 days at ~5s ledgers
-const TTL_EXTEND_TO: u32 = 3_110_400; // ~180 days; clamp to network max
-
-#[contracterror]
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u32)]
-pub enum Error {
-    OrgAlreadyRegistered = 1,
-    OrgNotRegistered = 2,
-    CountDecreased = 3,
-    PeriodRegression = 4,
-    CheckpointNotFound = 5,
-    AuditorNotAuthorized = 6,
-    RootMismatch = 7,
-    AlreadyWitnessed = 8,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Checkpoint {
-    pub id: u32,
-    pub root: BytesN<32>,
-    pub prev_root: BytesN<32>,
-    pub record_count: u64, // cumulative total records anchored to date
-    pub period_start: u64,
-    pub period_end: u64,
-    pub ledger: u32,
-    pub timestamp: u64,
-}
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DataKey {
-    Org(Address),
-    Latest(Address),                 // latest checkpoint id
-    Checkpoint(Address, u32),
-    Auditor(Address, Address),       // (org, auditor) -> bool
-    Witness(Address, u32, Address),  // (org, checkpoint, auditor) -> ledger seq
-}
-
-#[contract]
-pub struct Proofbook;
-
-#[contractimpl]
-impl Proofbook {
-    pub fn register_org(env: Env, org: Address) -> Result<(), Error> {
-        org.require_auth();
-        let key = DataKey::Org(org.clone());
-        if env.storage().persistent().has(&key) {
-            return Err(Error::OrgAlreadyRegistered);
-        }
-        env.storage().persistent().set(&key, &true);
-        Self::bump(&env, &key);
-        env.events().publish((symbol_short!("org_reg"), org), ());
-        Ok(())
-    }
-
-    pub fn anchor_checkpoint(
-        env: Env,
-        org: Address,
-        root: BytesN<32>,
-        record_count: u64,
-        period_start: u64,
-        period_end: u64,
-    ) -> Result<u32, Error> {
-        org.require_auth();
-        let org_key = DataKey::Org(org.clone());
-        if !env.storage().persistent().has(&org_key) {
-            return Err(Error::OrgNotRegistered);
-        }
-        if record_count == 0 {
-            return Err(Error::CountDecreased);
-        }
-        if period_end < period_start {
-            return Err(Error::PeriodRegression);
-        }
-
-        let latest_key = DataKey::Latest(org.clone());
-        let (id, prev_root) = match env.storage().persistent().get::<_, u32>(&latest_key) {
-            Some(last_id) => {
-                let prev: Checkpoint = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::Checkpoint(org.clone(), last_id))
-                    .ok_or(Error::CheckpointNotFound)?;
-                if record_count <= prev.record_count {
-                    return Err(Error::CountDecreased);
-                }
-                if period_start < prev.period_end {
-                    return Err(Error::PeriodRegression);
-                }
-                (last_id + 1, prev.root)
-            }
-            None => (1, BytesN::from_array(&env, &[0u8; 32])),
-        };
-
-        let cp = Checkpoint {
-            id,
-            root: root.clone(),
-            prev_root,
-            record_count,
-            period_start,
-            period_end,
-            ledger: env.ledger().sequence(),
-            timestamp: env.ledger().timestamp(),
-        };
-
-        let cp_key = DataKey::Checkpoint(org.clone(), id);
-        env.storage().persistent().set(&cp_key, &cp);
-        env.storage().persistent().set(&latest_key, &id);
-
-        Self::bump(&env, &org_key);
-        Self::bump(&env, &cp_key);
-        Self::bump(&env, &latest_key);
-
-        env.events().publish((symbol_short!("anchor"), org, id), root);
-        Ok(id)
-    }
-
-    pub fn authorize_auditor(env: Env, org: Address, auditor: Address) -> Result<(), Error> {
-        org.require_auth();
-        let org_key = DataKey::Org(org.clone());
-        if !env.storage().persistent().has(&org_key) {
-            return Err(Error::OrgNotRegistered);
-        }
-        let key = DataKey::Auditor(org.clone(), auditor.clone());
-        env.storage().persistent().set(&key, &true);
-        Self::bump(&env, &org_key);
-        Self::bump(&env, &key);
-        env.events().publish((symbol_short!("aud_auth"), org), auditor);
-        Ok(())
-    }
-
-    pub fn revoke_auditor(env: Env, org: Address, auditor: Address) -> Result<(), Error> {
-        org.require_auth();
-        let org_key = DataKey::Org(org.clone());
-        if !env.storage().persistent().has(&org_key) {
-            return Err(Error::OrgNotRegistered);
-        }
-        let key = DataKey::Auditor(org.clone(), auditor.clone());
-        let authorized: bool = env.storage().persistent().get(&key).unwrap_or(false);
-        if !authorized {
-            return Err(Error::AuditorNotAuthorized);
-        }
-        env.storage().persistent().set(&key, &false);
-        Self::bump(&env, &org_key);
-        Self::bump(&env, &key);
-        env.events().publish((symbol_short!("aud_rev"), org), auditor);
-        Ok(())
-    }
-
-    pub fn witness_checkpoint(
-        env: Env,
-        org: Address,
-        checkpoint_id: u32,
-        auditor: Address,
-        root_seen: BytesN<32>,
-    ) -> Result<(), Error> {
-        auditor.require_auth();
-        let authorized: bool = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Auditor(org.clone(), auditor.clone()))
-            .unwrap_or(false);
-        if !authorized {
-            return Err(Error::AuditorNotAuthorized);
-        }
-        let cp: Checkpoint = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Checkpoint(org.clone(), checkpoint_id))
-            .ok_or(Error::CheckpointNotFound)?;
-        if cp.root != root_seen {
-            return Err(Error::RootMismatch);
-        }
-        let wkey = DataKey::Witness(org.clone(), checkpoint_id, auditor.clone());
-        if env.storage().persistent().has(&wkey) {
-            return Err(Error::AlreadyWitnessed);
-        }
-        env.storage().persistent().set(&wkey, &env.ledger().sequence());
-        Self::bump(&env, &wkey);
-        env.events().publish((symbol_short!("witness"), org, checkpoint_id), auditor);
-        Ok(())
-    }
-
-    pub fn get_checkpoint(env: Env, org: Address, id: u32) -> Result<Checkpoint, Error> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Checkpoint(org, id))
-            .ok_or(Error::CheckpointNotFound)
-    }
-
-    pub fn latest_checkpoint(env: Env, org: Address) -> Result<Checkpoint, Error> {
-        let latest_key = DataKey::Latest(org.clone());
-        let last_id: u32 = env
-            .storage()
-            .persistent()
-            .get(&latest_key)
-            .ok_or(Error::CheckpointNotFound)?;
-        Self::get_checkpoint(env, org, last_id)
-    }
-
-    pub fn is_witnessed_by(env: Env, org: Address, id: u32, auditor: Address) -> bool {
-        env.storage()
-            .persistent()
-            .has(&DataKey::Witness(org, id, auditor))
-    }
-
-    pub fn get_witness_ledger(env: Env, org: Address, id: u32, auditor: Address) -> Option<u32> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Witness(org, id, auditor))
-    }
-
-    pub fn is_authorized_auditor(env: Env, org: Address, auditor: Address) -> bool {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Auditor(org, auditor))
-            .unwrap_or(false)
-    }
-
-    pub fn extend_checkpoint_ttl(env: Env, org: Address, id: u32) -> Result<(), Error> {
-        let cp_key = DataKey::Checkpoint(org.clone(), id);
-        if !env.storage().persistent().has(&cp_key) {
-            return Err(Error::CheckpointNotFound);
-        }
-        let org_key = DataKey::Org(org.clone());
-        if env.storage().persistent().has(&org_key) {
-            Self::bump(&env, &org_key);
-        }
-        let latest_key = DataKey::Latest(org);
-        if env.storage().persistent().has(&latest_key) {
-            Self::bump(&env, &latest_key);
-        }
-        Self::bump(&env, &cp_key);
-        Ok(())
-    }
-
-    fn bump(env: &Env, key: &DataKey) {
-        env.storage().persistent().extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
-        env.storage().instance().extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
-    }
-}
-```
+- [`contracts/proofbook/src/lib.rs`](contracts/proofbook/src/lib.rs) and [`test.rs`](contracts/proofbook/src/test.rs)
+- [`contracts/grant-vault/src/lib.rs`](contracts/grant-vault/src/lib.rs) and [`test.rs`](contracts/grant-vault/src/test.rs)
+- [docs/STELLAR_ECOSYSTEM.md](docs/STELLAR_ECOSYSTEM.md) for cross-contract integration, Noir/RISC Zero verifier hooks, and live Testnet contract IDs
 
 ### 6.3 Contract design notes
 
@@ -764,9 +544,14 @@ Please do not open public issues for security bugs. Email `security@proofbook.or
 ```
 proofbook/
 ├── contracts/
-│   └── proofbook/            # Soroban contract (Rust)
+│   ├── proofbook/            # Soroban contract: checkpoints, witnessing, Merkle & ZK hooks (Rust)
+│   │   ├── src/lib.rs
+│   │   ├── src/test.rs
+│   │   └── registry.json
+│   └── grant-vault/          # Audit-gated milestone grant escrow composing with Proofbook (Rust)
 │       ├── src/lib.rs
-│       └── src/test.rs
+│       ├── src/test.rs
+│       └── registry.json
 ├── packages/
 │   ├── crypto/               # canonicalization, commitments, Merkle tree, signatures (TS)
 │   └── verifier/             # stateless proof-bundle verification (TS), published to npm
@@ -784,7 +569,8 @@ proofbook/
 ├── scripts/
 │   └── demo-drill.ts         # interactive terminal demo drill
 ├── docs/
-│   └── DEMO_GUIDE.md         # live presentation and demo recording guide
+│   ├── DEMO_GUIDE.md         # live presentation and demo recording guide
+│   └── STELLAR_ECOSYSTEM.md  # composable Soroban architecture, ZK hooks, and mainnet checklist
 ├── LICENSE
 └── README.md
 ```
@@ -795,7 +581,7 @@ proofbook/
 
 ### 12.1 Prerequisites
 
-- Rust (stable) and the WASM target: `rustup target add wasm32-unknown-unknown`
+- Rust (stable) and the Soroban WASM target: `rustup target add wasm32v1-none`
 - Stellar CLI (see the official Stellar docs for the current install command)
 - Node.js 20+ and pnpm
 - Docker and Docker Compose (optional; local dev supports PGlite without Docker)
@@ -809,12 +595,11 @@ cd Proofbook
 pnpm install
 ```
 
-### 12.3 Build and test the contract
+### 12.3 Build and test the contracts
 
 ```bash
-cd contracts/proofbook
-cargo test
-cargo build --target wasm32-unknown-unknown --release
+cargo test --workspace
+cargo build --workspace --target wasm32v1-none --release
 ```
 
 ### 12.4 Deploy to testnet
@@ -824,12 +609,18 @@ cargo build --target wasm32-unknown-unknown --release
 stellar keys generate proofbook-deployer --network testnet
 stellar keys fund proofbook-deployer --network testnet
 
-# Deploy
+# Deploy Proofbook
 stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/proofbook.wasm \
+  --wasm target/wasm32v1-none/release/proofbook.wasm \
   --source proofbook-deployer \
   --network testnet
-# Note the returned contract ID
+
+# Deploy GrantVault (audit-gated milestone escrow)
+stellar contract deploy \
+  --wasm target/wasm32v1-none/release/proofbook_grant_vault.wasm \
+  --source proofbook-deployer \
+  --network testnet
+# Note the returned contract IDs
 ```
 
 > CLI command names and flags change between versions; confirm against the current Stellar documentation if a command fails.
@@ -913,7 +704,12 @@ pnpm test:e2e                   # run 5-stage End-to-End verification drill
 - [x] PB1 format spec and test vectors
 - [x] Soroban contract: organizations, anchoring, chain linkage, auditor witnessing
 - [x] Contract tests including adversarial cases (branching, regression, unauthorized witness)
-- [x] Testnet deployment (`CDB4DCLRAIAGILGM4DWIOKOTSWDDY6IGP4X4FF62DA3GUQQ4LEKD5VCD`)
+- [x] Composable Soroban primitives: on-chain PB1 Merkle inclusion verification (`verify_leaf_inclusion`), deduplicated auditor quorum counting (`count_witnesses`), pluggable Noir/RISC Zero ZK verifier hook (`verify_zk_statement`), and `GrantVault` milestone escrow
+- [x] Testnet deployment:
+  - `Proofbook` (latest): `CD3O2D4KOYHJJSVMB3IXATCQX5SR4FZCG4ATEA4HQK66PEEMX3Z2BHAH`
+  - `GrantVault`: `CARBNSQNJ23TOB5AKOTPVFHTZINM55YE74AR7JAVVKNZ4I5ZUQ4FVWPP`
+  - Legacy sample bundle checkpoint #1: `CDB4DCLRAIAGILGM4DWIOKOTSWDDY6IGP4X4FF62DA3GUQQ4LEKD5VCD`
+- See [docs/STELLAR_ECOSYSTEM.md](docs/STELLAR_ECOSYSTEM.md) for cross-contract integration, Smart Account / Varial / MetaMask support, and the mainnet checklist.
 
 ### Phase 1: Capture and anchoring (weeks 3-6)
 
