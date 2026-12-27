@@ -395,3 +395,64 @@ fn test_count_witnesses_deduplicates_auditors() {
     list_all.push_back(auditor3);
     assert_eq!(client.count_witnesses(&org, &cp1, &list_all), 2);
 }
+
+#[contract]
+pub struct MockZkVerifier;
+
+#[contractimpl]
+impl MockZkVerifier {
+    pub fn verify(_env: Env, proof: Bytes, public_inputs: Vec<BytesN<32>>) -> bool {
+        // Accepts non-empty proof whose marker byte is 0x01 and has at least 1 public input
+        proof.len() > 0 && proof.get(0) == Some(0x01) && public_inputs.len() >= 1
+    }
+}
+
+#[test]
+fn test_verify_zk_statement_binds_checkpoint_root() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(Proofbook, ());
+    let client = ProofbookClient::new(&env, &contract_id);
+    let verifier_id = env.register(MockZkVerifier, ());
+
+    let org = Address::generate(&env);
+    let root = BytesN::from_array(&env, &[0x55u8; 32]);
+    let wrong_root = BytesN::from_array(&env, &[0x66u8; 32]);
+
+    client.register_org(&org);
+    let cp1 = client.anchor_checkpoint(&org, &root, &10, &100, &200);
+
+    let mut valid_inputs: Vec<BytesN<32>> = Vec::new(&env);
+    valid_inputs.push_back(root.clone());
+
+    let mut valid_proof = Bytes::new(&env);
+    valid_proof.push_back(0x01);
+
+    // 1. Fails before verifier is configured
+    let res_missing = client.try_verify_zk_statement(&org, &cp1, &valid_proof, &valid_inputs);
+    assert_eq!(res_missing, Err(Ok(Error::ZkVerifierNotConfigured)));
+
+    // 2. Configure pluggable Noir / RISC Zero verifier
+    client.set_zk_verifier(&org, &verifier_id);
+    assert_eq!(client.get_zk_verifier(&org), Some(verifier_id));
+
+    // 3. Valid proof bound to checkpoint root passes
+    assert!(client.verify_zk_statement(&org, &cp1, &valid_proof, &valid_inputs));
+
+    // 4. Invalid proof fails
+    let mut bad_proof = Bytes::new(&env);
+    bad_proof.push_back(0x00);
+    assert!(!client.verify_zk_statement(&org, &cp1, &bad_proof, &valid_inputs));
+
+    // 5. Proof bound to a different root is rejected
+    let mut wrong_inputs: Vec<BytesN<32>> = Vec::new(&env);
+    wrong_inputs.push_back(wrong_root);
+    let res_mismatch = client.try_verify_zk_statement(&org, &cp1, &valid_proof, &wrong_inputs);
+    assert_eq!(res_mismatch, Err(Ok(Error::RootMismatch)));
+
+    // 6. Empty public inputs rejected
+    let empty_inputs: Vec<BytesN<32>> = Vec::new(&env);
+    let res_empty = client.try_verify_zk_statement(&org, &cp1, &valid_proof, &empty_inputs);
+    assert_eq!(res_empty, Err(Ok(Error::RootMismatch)));
+}

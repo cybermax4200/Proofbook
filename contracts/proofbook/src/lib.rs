@@ -1,10 +1,18 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, BytesN,
-    Env, Vec,
+    contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
+    Bytes, BytesN, Env, Vec,
 };
 
 const DOMAIN_INTERNAL_NODE: u8 = 0x01;
+
+/// Pluggable ZK verifier contract interface (compatible with Noir or RISC Zero
+/// Soroban verifiers). The first public input (`public_inputs[0]`) is always
+/// bound by `Proofbook::verify_zk_statement` to the anchored checkpoint root.
+#[contractclient(name = "ZkVerifierClient")]
+pub trait ZkVerifierInterface {
+    fn verify(env: Env, proof: Bytes, public_inputs: Vec<BytesN<32>>) -> bool;
+}
 
 const TTL_THRESHOLD: u32 = 518_400; // ~30 days at ~5s ledgers
 const TTL_EXTEND_TO: u32 = 3_110_400; // ~180 days; clamp to network max
@@ -23,6 +31,7 @@ pub enum Error {
     AlreadyWitnessed = 8,
     InvalidRoot = 9,
     WitnessNotFound = 10,
+    ZkVerifierNotConfigured = 11,
 }
 
 #[contracttype]
@@ -55,6 +64,7 @@ pub enum DataKey {
     Checkpoint(Address, u32),
     Auditor(Address, Address),      // (org, auditor) -> bool
     Witness(Address, u32, Address), // (org, checkpoint, auditor) -> ledger seq
+    ZkVerifier(Address),            // org -> optional Noir/RISC Zero verifier contract
 }
 
 #[contract]
@@ -316,6 +326,56 @@ impl Proofbook {
             }
         }
         count
+    }
+
+    /// Configures a pluggable ZK verifier contract (e.g., Noir or RISC Zero) for `org`.
+    /// Requires `org` authorization (works with classic multisig and Soroban smart accounts).
+    pub fn set_zk_verifier(env: Env, org: Address, verifier: Address) -> Result<(), Error> {
+        org.require_auth();
+        let org_key = DataKey::Org(org.clone());
+        if !env.storage().persistent().has(&org_key) {
+            return Err(Error::OrgNotRegistered);
+        }
+        let key = DataKey::ZkVerifier(org.clone());
+        env.storage().persistent().set(&key, &verifier);
+        Self::bump(&env, &org_key);
+        Self::bump(&env, &key);
+        env.events()
+            .publish((symbol_short!("zk_set"), org), verifier);
+        Ok(())
+    }
+
+    /// Returns the configured ZK verifier contract address for `org`, if any.
+    pub fn get_zk_verifier(env: Env, org: Address) -> Option<Address> {
+        env.storage().persistent().get(&DataKey::ZkVerifier(org))
+    }
+
+    /// Verifies a ZK statement (Noir / RISC Zero) against an anchored checkpoint root.
+    ///
+    /// Enforces that `public_inputs[0] == checkpoint.root`, binding the zero-knowledge
+    /// proof directly to the organization's anchored PB1 Merkle root so statements like
+    /// "total spend <= $50,000" cannot be replayed against a different dataset.
+    pub fn verify_zk_statement(
+        env: Env,
+        org: Address,
+        checkpoint_id: u32,
+        proof: Bytes,
+        public_inputs: Vec<BytesN<32>>,
+    ) -> Result<bool, Error> {
+        let verifier = env
+            .storage()
+            .persistent()
+            .get::<_, Address>(&DataKey::ZkVerifier(org.clone()))
+            .ok_or(Error::ZkVerifierNotConfigured)?;
+
+        let cp = Self::get_checkpoint(env.clone(), org, checkpoint_id)?;
+        let committed_root = public_inputs.get(0).ok_or(Error::RootMismatch)?;
+        if committed_root != cp.root {
+            return Err(Error::RootMismatch);
+        }
+
+        let client = ZkVerifierClient::new(&env, &verifier);
+        Ok(client.verify(&proof, &public_inputs))
     }
 
     pub fn extend_auditor_ttl(env: Env, org: Address, auditor: Address) -> Result<(), Error> {
