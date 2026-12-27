@@ -1,0 +1,17 @@
+{
+  "name": "proofbook-grant-vault",
+  "version": "0.1.0",
+  "description": "Audit-gated milestone grant escrow for Stellar Soroban. Releases token tranches only after Proofbook confirms a K-of-N auditor witness quorum and a valid on-chain PB1 Merkle inclusion proof.",
+  "license": "MIT",
+  "repository": "https://github.com/cybermax4200/Proofbook",
+  "category": "treasury",
+  "tags": ["grants", "escrow", "audit", "milestone", "dao", "scf", "usdc"],
+  "dependencies": ["proofbook"],
+  "exports": [
+    "create_grant",
+    "release_milestone",
+    "cancel_and_refund",
+    "get_grant",
+    "is_milestone_released"
+  ]
+}

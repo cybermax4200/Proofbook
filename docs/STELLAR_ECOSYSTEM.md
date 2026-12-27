@@ -51,14 +51,37 @@ assert!(valid);
 
 ---
 
-## 3. Publishable SDK Packages
+## 3. 2026 Stellar Ecosystem Integrations
+
+### Pluggable ZK Selective Disclosure (`PB2` — Noir & RISC Zero)
+`Proofbook` exposes `set_zk_verifier(org, verifier)` and `verify_zk_statement(org, checkpoint_id, proof, public_inputs)`. It enforces that `public_inputs[0] == checkpoint.root` before delegating to any Soroban-compatible Noir or RISC Zero verifier contract implementing:
+
+```rust
+fn verify(env: Env, proof: Bytes, public_inputs: Vec<BytesN<32>>) -> bool;
+```
+
+This lets organizations prove aggregate statements (e.g., *"total Q4 disbursements ≤ $50,000"*) without disclosing individual field values or salts.
+
+### Smart Account Kit & Delegated Auth
+Because `Proofbook` relies exclusively on `org.require_auth()`, organizations do not need raw `S...` keys in production. An org can be a **Soroban Smart Account** (via Smart Account Kit + passkeys + delegated auth) with scoped policies authorizing `anchor_checkpoint` while keeping treasury/admin authority protected by recovery signers.
+
+### Varial & MetaMask Auditor Onboarding
+The Auditor Workspace (`apps/web/src/app/auditor/page.tsx`) supports **Varial (formerly Freighter)** (`window.varialApi` / `window.freighterApi`) and **MetaMask (Stellar)** alongside embedded keypairs so external auditors can countersign checkpoints without installing a niche wallet.
+
+### OpenZeppelin Contracts v0.8 & Stellar Registry
+- Registry manifests are included at `contracts/proofbook/registry.json` and `contracts/grant-vault/registry.json` for publishing to **Stellar Registry**.
+- For mainnet deployment, adopt **OpenZeppelin Contracts v0.8** patterns (multisig access control and timelocked upgradeability, or immutable deployment once audited) instead of hand-rolling governance primitives.
+
+---
+
+## 4. Publishable SDK Packages
 
 - **`@proofbook/crypto`** — PB1 canonicalization, salted field commitments (`0x02`), record leaves (`0x00`), Merkle trees (`0x01`, odd-node promotion), and Ed25519 signatures.
 - **`@proofbook/verifier`** — Stateless offline and Soroban RPC verification of proof bundles and checkpoint hash chains.
 
 ---
 
-## 4. Mainnet & Audit Readiness Checklist
+## 5. Mainnet & Audit Readiness Checklist
 
 - [ ] **External security audit** of `contracts/proofbook`, `contracts/grant-vault`, and `spec/FORMAT.md` (PB1).
 - [ ] **Upgradeability & governance policy:** Deploy mainnet contracts either immutable or behind a documented multisig with timelock.

@@ -1,0 +1,24 @@
+{
+  "name": "proofbook",
+  "version": "0.1.0",
+  "description": "Tamper-evident PB1 Merkle checkpoint registry with auditor witnessing, on-chain Merkle inclusion proofs, and pluggable Noir/RISC Zero ZK verifier hooks for Stellar Soroban.",
+  "license": "MIT",
+  "repository": "https://github.com/cybermax4200/Proofbook",
+  "category": "compliance",
+  "tags": ["audit", "merkle", "selective-disclosure", "zk", "noir", "risc-zero", "ngo", "rwa"],
+  "exports": [
+    "register_org",
+    "anchor_checkpoint",
+    "authorize_auditor",
+    "revoke_auditor",
+    "witness_checkpoint",
+    "verify_leaf_inclusion",
+    "count_witnesses",
+    "set_zk_verifier",
+    "get_zk_verifier",
+    "verify_zk_statement",
+    "get_checkpoint",
+    "latest_checkpoint",
+    "checkpoint_count"
+  ]
+}
