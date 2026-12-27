@@ -8,10 +8,10 @@ This document outlines how Proofbook evolves from a standalone evidence-anchorin
 
 Rather than keeping Proofbook siloed as a single web app, the smart contracts expose minimal, composable verification primitives that any Soroban contract can call:
 
-| Contract | Path | Role |
-|---|---|---|
-| **Proofbook** | `contracts/proofbook` | Anchors hash-linked PB1 Merkle roots, manages auditor authorization and witness attestations, verifies PB1 Merkle inclusion proofs on-chain (`verify_leaf_inclusion`), and counts distinct auditor witnesses (`count_witnesses`). |
-| **GrantVault** | `contracts/grant-vault` | Reference audit-gated milestone escrow. Locks a Soroban token (e.g., USDC SAC) and releases each milestone **only** when Proofbook confirms both a K-of-N auditor witness quorum and a valid on-chain PB1 Merkle inclusion proof for a strictly newer checkpoint. |
+| Contract | Path | Testnet Contract ID | Role |
+|---|---|---|---|
+| **Proofbook** | `contracts/proofbook` | `CD3O2D4KOYHJJSVMB3IXATCQX5SR4FZCG4ATEA4HQK66PEEMX3Z2BHAH` | Anchors hash-linked PB1 Merkle roots, manages auditor authorization and witness attestations, verifies PB1 Merkle inclusion proofs on-chain (`verify_leaf_inclusion`), counts distinct auditor witnesses (`count_witnesses`), and exposes pluggable Noir/RISC Zero ZK verifier hooks (`verify_zk_statement`). |
+| **GrantVault** | `contracts/grant-vault` | `CARBNSQNJ23TOB5AKOTPVFHTZINM55YE74AR7JAVVKNZ4I5ZUQ4FVWPP` | Reference audit-gated milestone escrow. Locks a Soroban token (e.g., USDC SAC) and releases each milestone **only** when Proofbook confirms both a K-of-N auditor witness quorum and a valid on-chain PB1 Merkle inclusion proof for a strictly newer checkpoint. |
 
 ```mermaid
 flowchart LR
