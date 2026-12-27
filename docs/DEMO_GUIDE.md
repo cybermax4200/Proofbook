@@ -67,7 +67,7 @@ pnpm web:dev
    - Click **Inspect Evidence** on the audited record to show the per-field commitments (`0x02`), Maker & Checker Ed25519 signature checks, and bound SHA-256 invoice hash.
 4. **One-Click On-Chain Witnessing**:
    - Select **Checkpoint #2** (status: *Awaiting Witness*).
-   - Choose **Stellar Auditor Keypair** or **Stellar Wallet / Freighter**.
+   - Choose **Stellar Auditor Keypair**, **Varial (Freighter)**, or **MetaMask (Stellar)**.
    - Click **One-Click Witness Checkpoint #2 on Stellar**.
    - Point out the resulting `witness_checkpoint` transaction hash, ledger sequence, and updated status badge (`Witnessed`).
 5. **Export Audit Assurance Report (PDF & JSON) with Embedded QR Code**:

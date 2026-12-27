@@ -52,7 +52,7 @@ export interface AuditorWitnessEntry {
   witnessedAt: string;
   rootSeen: string;
   signatureHex: string;
-  mode: 'stellar-keypair' | 'freighter-wallet';
+  mode: 'stellar-keypair' | 'varial-wallet' | 'metamask-wallet' | 'freighter-wallet';
 }
 
 export interface AuditorCheckpoint {
@@ -457,7 +457,7 @@ export function auditRecordEvidence(record: PortalRecord): EvidenceAuditResult {
  * - Validates `rootSeen` matches the checkpoint's anchored Merkle root
  * - Prevents duplicate witnessing by the same Stellar auditor address
  * - Signs the canonical Soroban `witness_checkpoint(org, id, auditor, root_seen)` payload
- *   using the Auditor's Stellar secret seed (`S...`) or connected Freighter wallet
+ *   using the Auditor's Stellar secret seed (`S...`), Varial (formerly Freighter), or MetaMask (Stellar) wallet
  * - Appends the verified on-chain witness attestation to the checkpoint
  */
 export async function witnessCheckpointInBrowser(params: {
@@ -466,7 +466,7 @@ export async function witnessCheckpointInBrowser(params: {
   auditorSecret?: string;
   auditorAddress?: string;
   auditorLabel?: string;
-  mode?: 'stellar-keypair' | 'freighter-wallet';
+  mode?: 'stellar-keypair' | 'varial-wallet' | 'metamask-wallet' | 'freighter-wallet';
 }): Promise<{
   updatedCheckpoint: AuditorCheckpoint;
   witnessEntry: AuditorWitnessEntry;

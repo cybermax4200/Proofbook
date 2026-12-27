@@ -44,9 +44,9 @@ export default function AuditorWorkspacePage() {
   const [checkpoints, setCheckpoints] = useState<AuditorCheckpoint[]>([]);
   const [records, setRecords] = useState<PortalRecord[]>([]);
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<number>(2);
-  const [walletMode, setWalletMode] = useState<'stellar-keypair' | 'freighter-wallet'>(
-    'stellar-keypair'
-  );
+  const [walletMode, setWalletMode] = useState<
+    'stellar-keypair' | 'varial-wallet' | 'metamask-wallet' | 'freighter-wallet'
+  >('stellar-keypair');
   const [auditorSecret, setAuditorSecret] = useState(defaultWallet.secretKey);
   const [auditorAddress, setAuditorAddress] = useState(defaultWallet.publicKey);
   const [auditorLabel, setAuditorLabel] = useState(defaultWallet.label);
@@ -114,17 +114,19 @@ export default function AuditorWorkspacePage() {
     auditorSecret,
   ]);
 
-  const handleConnectFreighter = async () => {
-    setWalletMode('freighter-wallet');
+  const handleConnectVarial = async () => {
+    setWalletMode('varial-wallet');
     const anyWin = typeof window !== 'undefined' ? (window as any) : null;
-    if (anyWin?.freighterApi?.getPublicKey) {
+    // Varial (formerly Freighter) exposes window.varialApi or legacy window.freighterApi
+    const api = anyWin?.varialApi || anyWin?.freighterApi;
+    if (api?.getPublicKey) {
       try {
-        const pub = await anyWin.freighterApi.getPublicKey();
+        const pub = await api.getPublicKey();
         if (pub) {
           setAuditorAddress(pub);
           setBanner({
             type: 'info',
-            text: `Connected Stellar Wallet extension: ${pub.slice(0, 10)}...${pub.slice(-6)}`,
+            text: `Connected Varial wallet: ${pub.slice(0, 10)}...${pub.slice(-6)}`,
           });
           return;
         }
@@ -134,7 +136,32 @@ export default function AuditorWorkspacePage() {
     }
     setBanner({
       type: 'info',
-      text: `Stellar browser wallet ready (${defaultWallet.publicKey.slice(0, 10)}...${defaultWallet.publicKey.slice(-6)})`,
+      text: `Varial (Freighter) not detected — using demo keypair (${defaultWallet.publicKey.slice(0, 10)}...${defaultWallet.publicKey.slice(-6)})`,
+    });
+  };
+
+  const handleConnectMetaMask = async () => {
+    setWalletMode('metamask-wallet');
+    const anyWin = typeof window !== 'undefined' ? (window as any) : null;
+    if (anyWin?.ethereum?.request) {
+      try {
+        const accounts: string[] = await anyWin.ethereum.request({
+          method: 'eth_requestAccounts',
+        });
+        if (accounts?.[0]) {
+          setBanner({
+            type: 'info',
+            text: `MetaMask connected (${accounts[0].slice(0, 8)}...${accounts[0].slice(-4)}). Select Stellar network in MetaMask to co-sign.`,
+          });
+          return;
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    setBanner({
+      type: 'info',
+      text: `MetaMask not detected — using demo Stellar keypair (${defaultWallet.publicKey.slice(0, 10)}...${defaultWallet.publicKey.slice(-6)})`,
     });
   };
 
@@ -272,15 +299,28 @@ export default function AuditorWorkspacePage() {
 
             <button
               type="button"
-              onClick={handleConnectFreighter}
+              onClick={handleConnectVarial}
               className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                walletMode === 'freighter-wallet'
+                walletMode === 'varial-wallet' || walletMode === 'freighter-wallet'
                   ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
                   : 'border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
               }`}
             >
               <Wallet className="h-3.5 w-3.5" />
-              <span>Stellar Wallet / Freighter</span>
+              <span>Varial (Freighter)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleConnectMetaMask}
+              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                walletMode === 'metamask-wallet'
+                  ? 'bg-amber-600 text-white shadow-md shadow-amber-600/20'
+                  : 'border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              <Wallet className="h-3.5 w-3.5" />
+              <span>MetaMask (Stellar)</span>
             </button>
 
             <button
